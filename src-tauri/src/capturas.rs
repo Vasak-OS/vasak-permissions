@@ -116,6 +116,20 @@ impl ServicioDeCapturas {
     /// Sacarla nada más de nuestra lista dejaría a alguien creyendo que dejó de
     /// compartir su pantalla sin que fuera cierto, que es la peor forma de
     /// fallar que tiene esto.
+    ///
+    /// Seguridad: esto corta la captura de **cualquier** app, a propósito. Es
+    /// el botón «dejar de compartir» del indicador, que la persona aprieta para
+    /// cortar una captura que no es suya —y desde acá todas las sesiones las
+    /// creó el mismo `xdg-desktop-portal`, así que no hay un «dueño» por app que
+    /// distinguir—. En un bus de sesión same-uid cualquier proceso ya corre como
+    /// la persona y puede hacer cosas peores (matar la app que captura, ptrace):
+    /// same-uid no es una frontera dura, así que no se gatea por quién llama.
+    /// Una etiqueta de AppArmor no ayudaría —el panel no tiene un perfil propio y
+    /// forzado, y además la etiqueta identifica, no contiene: se puede reclamar—.
+    /// El riesgo es sólo-disponibilidad (no concede ni lee nada) y es
+    /// intencionalmente amplio. El cierre del backend del portal
+    /// (`SesionReenviada::close`) sí se gatea por el peer creador; ver ahí.
+    /// Issue #123.
     async fn cerrar(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,

@@ -42,6 +42,8 @@ use std::collections::HashMap;
 
 use tauri::{AppHandle, Runtime};
 use zbus::interface;
+use zbus::message::Header;
+use zbus::names::{OwnedUniqueName, UniqueName};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::dialog::{PortalQuestion, Question};
@@ -132,6 +134,7 @@ impl<R: Runtime> ScreenCastBackend<R> {
     async fn create_session(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
         handle: OwnedObjectPath,
         session_handle: OwnedObjectPath,
         app_id: String,
@@ -150,6 +153,8 @@ impl<R: Runtime> ScreenCastBackend<R> {
             let sesion = SesionReenviada {
                 destino: session_handle.clone(),
                 capturas: self.capturas.clone(),
+                // Quién la crea es el único que después puede cerrarla.
+                creador: header.sender().map(|s| OwnedUniqueName::from(s.clone())),
             };
             if let Err(error) = connection.object_server().at(&session_handle, sesion).await {
                 eprintln!("[vasak-permissions-agent] no se pudo exportar la sesión: {error}");
@@ -259,6 +264,24 @@ struct SesionReenviada {
     destino: OwnedObjectPath,
     /// Para que cerrarla la saque de lo que el panel muestra.
     capturas: crate::capturas::Registro,
+    /// El unique-name que creó la sesión: el frontend `xdg-desktop-portal`, que
+    /// es el único que habla con este backend. Sólo él puede cerrarla (ver
+    /// `close`). `None` sólo si el bus no enrutó sender, que no pasa en un bus
+    /// real; se trata como no autorizado.
+    creador: Option<OwnedUniqueName>,
+}
+
+/// ¿Puede `quien_llama` cerrar una sesión creada por `creador`?
+///
+/// Sólo el mismo peer que la creó —el frontend del portal—. Falla cerrado: sin
+/// creador registrado o sin sender en el mensaje, no se autoriza. Función pura
+/// para poder probar la decisión sin un `Header` real (el bus no se instancia
+/// en un unit test).
+fn close_autorizado(creador: Option<&UniqueName>, quien_llama: Option<&UniqueName>) -> bool {
+    match (creador, quien_llama) {
+        (Some(creador), Some(quien)) => creador == quien,
+        _ => false,
+    }
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Session")]
@@ -269,7 +292,23 @@ impl SesionReenviada {
     /// vista del portal y `xdpw` seguiría capturando: la persona creería que
     /// dejó de compartir su pantalla y no sería cierto. Es la peor forma de
     /// fallar que tiene esta pantalla.
-    async fn close(&self, #[zbus(connection)] connection: &zbus::Connection) {
+    async fn close(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) {
+        // Sólo el peer que creó la sesión —el frontend del portal— la cierra.
+        // Sin esto, cualquier par del bus de sesión que supiera la ruta (la
+        // filtra `ar.net.vasak.os.Captura.sesiones()`) podía reenviar `Close` a
+        // wlr y tirar abajo la captura de otra app. CWE-862.
+        if !close_autorizado(self.creador.as_deref(), header.sender()) {
+            eprintln!(
+                "[vasak-permissions-agent] se rechazó cerrar la sesión {}: quien llama no la creó",
+                self.destino
+            );
+            return;
+        }
+
         if let Err(error) = connection
             .call_method(
                 Some(WLR_NAME),
@@ -431,6 +470,7 @@ mod tests {
             destino: OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/2")
                 .unwrap(),
             capturas: crate::capturas::Registro::nuevo(),
+            creador: None,
         };
         let xml = firma(&sesion);
         assert!(xml.contains(r#"<property name="version""#), "{xml}");
@@ -545,5 +585,34 @@ mod tests {
     #[test]
     fn el_camino_de_objeto_es_el_mismo_de_los_dos_lados() {
         assert_eq!(BACKEND_PATH, WLR_PATH);
+    }
+
+    fn nombre(n: &str) -> UniqueName<'_> {
+        UniqueName::try_from(n).unwrap()
+    }
+
+    #[test]
+    fn el_peer_que_creo_la_sesion_puede_cerrarla() {
+        let (creador, llama) = (nombre(":1.42"), nombre(":1.42"));
+        assert!(close_autorizado(Some(&creador), Some(&llama)));
+    }
+
+    #[test]
+    fn un_segundo_peer_no_puede_cerrar_la_sesion_ajena() {
+        let (creador, intruso) = (nombre(":1.42"), nombre(":1.99"));
+        assert!(!close_autorizado(Some(&creador), Some(&intruso)));
+    }
+
+    #[test]
+    fn sin_creador_registrado_el_cierre_se_rechaza() {
+        let llama = nombre(":1.42");
+        assert!(!close_autorizado(None, Some(&llama)));
+    }
+
+    #[test]
+    fn sin_sender_en_el_mensaje_el_cierre_se_rechaza() {
+        let creador = nombre(":1.42");
+        assert!(!close_autorizado(Some(&creador), None));
+        assert!(!close_autorizado(None, None));
     }
 }
