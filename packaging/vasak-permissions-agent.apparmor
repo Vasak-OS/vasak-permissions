@@ -66,6 +66,9 @@ profile vasak-permissions-agent /usr/bin/vasak-permissions-agent flags=(attach_d
   audit deny @{HOME}/.ssh/** rwkl,
   audit deny @{HOME}/.gnupg/** rwkl,
   audit deny @{HOME}/.local/share/vasak-keyring/** rwkl,
+  # Y el socket vivo del llavero, por donde llega la contraseña al iniciar sesión:
+  # el demonio lo niega en este mismo grupo (daemon/src/excepcion.rs), el agente no.
+  audit deny /run/user/*/vasak-keyring/** rw,
   audit deny /run/user/*/ssh-agent.socket rw,
   audit deny /run/user/*/gnupg/** rw,
   audit deny @{HOME}/.netrc rwkl,

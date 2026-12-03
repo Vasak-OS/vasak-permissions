@@ -495,6 +495,28 @@ mod tests {
         );
     }
 
+    /// El agente renderiza texto no confiable con WebKit y su perfil estático
+    /// es la única contención: cada negación de credenciales que genera el
+    /// demonio tiene que estar también ahí, o una regla nueva (o una que se
+    /// olvidó, como la del socket del llavero) deja al agente más abierto que
+    /// una aplicación común.
+    #[test]
+    fn el_perfil_del_agente_niega_todas_las_credenciales_que_niega_el_demonio() {
+        let agente = include_str!("../../packaging/vasak-permissions-agent.apparmor");
+        let reglas: Vec<&str> = agente.lines().map(str::trim).collect();
+        let (_, credenciales) = NEGACIONES
+            .iter()
+            .find(|(r, _)| *r == Resource::Credentials)
+            .unwrap();
+
+        for regla in *credenciales {
+            assert!(
+                reglas.contains(regla),
+                "al perfil del agente le falta `{regla}`"
+            );
+        }
+    }
+
     /// El caso real: el AppImage del equipo de pruebas tiene espacios.
     #[test]
     fn una_ruta_con_espacios_se_acepta_y_queda_entre_comillas() {
