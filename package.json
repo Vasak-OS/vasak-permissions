@@ -17,7 +17,7 @@
     "bibliotecasAtrasadas": {
       "pinia": "La 4 es un salto mayor de una biblioteca que usa el taller entero: el resto de las aplicaciones está en pinia 3 y subir sólo ésta parte el vocabulario compartido. Va en su propio PR, coordinado con el resto. config-manager 2.9 acepta las dos, así que ya no frena a nadie.",
       "typescript": "La 7 (el compilador reescrito) no trae `typescript/lib/tsc` y vue-tsc 3.3 lo busca ahí: `bun run build` se cae con ERR_PACKAGE_PATH_NOT_EXPORTED antes de mirar un archivo (medido en este repo). Por eso el rango es ~5.9.3. Se saca cuando vue-tsc publique una versión que soporte TypeScript 7.",
-      "@tauri-apps/api": "Va en ~2.12 porque el crate `tauri` no pasa de 2.12.x (los plugins y tauri-build fijan tauri-utils ~2.10), y la prueba tauri-version-alignment y `tauri build` exigen el mismo major.minor entre el crate y el paquete de npm. Se saca cuando salgan los plugins y tauri-build compatibles con tauri 2.13.",
+      "@tauri-apps/api": "Va en ~2.12 porque el crate `tauri` no pasa de 2.12.x (los plugins y tauri-build fijan tauri-utils ~2.10), y `tauri build` exige el mismo major.minor entre el crate y el paquete de npm. Se saca cuando salgan los plugins y tauri-build compatibles con tauri 2.13.",
       "@tauri-apps/cli": "Va junto con @tauri-apps/api y el crate tauri: la 2.13 del CLI corta `tauri build` con tauri 2.12 (found version mismatched tauri packages). Misma condición de salida."
     }
   },
