@@ -1583,6 +1583,26 @@ mod enforcement_tests {
         assert!(may_request("/usr/bin/vasak-connect", "input"));
     }
 
+    /// `input` es el control del puntero del KVM: sólo lo pide `vasak-connect`.
+    /// Un binario cualquiera, sin alcance declarado, no puede pedirlo aunque el
+    /// default de `may_request` sea permisivo con lo que no figura en la lista.
+    #[test]
+    fn un_binario_sin_alcance_que_no_es_connect_no_puede_pedir_input() {
+        let caller = "/home/x/navegador.AppImage";
+        assert!(
+            scope_of(caller).is_none(),
+            "el caso exige un binario sin alcance"
+        );
+        assert!(!may_request(caller, "input"));
+    }
+
+    /// La tabla de requester único no sobre-restringe: el mismo binario sin
+    /// alcance sigue pudiendo pedir los demás recursos.
+    #[test]
+    fn un_binario_sin_alcance_sigue_pudiendo_pedir_camera() {
+        assert!(may_request("/home/x/navegador.AppImage", "camera"));
+    }
+
     /// Y lo que sigue sin control no: guardar una decisión que no cambia nada
     /// es peor que no aceptarla.
     #[test]
