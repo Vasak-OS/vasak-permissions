@@ -31,6 +31,12 @@ resources:
     explanation: >-
       It will be able to see everything you type, in other applications too, and
       your passwords as well.
+  input:
+    title: Let {0} control the pointer on this computer?
+    explanation: >-
+      The phone will be able to move the pointer, click (left and right) and
+      scroll, as if you were using a touchpad. You can stop it whenever you want
+      from Privacy and security.
   account.email:
     title: Let {0} access your email?
     explanation: It will be able to read and send email from the account you choose.

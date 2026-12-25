@@ -15,6 +15,9 @@ export const KNOWN_RESOURCES = [
 	'screen-capture',
 	'location',
 	'input-capture',
+	// Inyectar teclado y puntero: lo pide vasak-connect para el KVM (teléfono→PC).
+	// Es el reverso de `input-capture`, que sólo lee el teclado.
+	'input',
 	'account.email',
 	'account.calendar',
 	'account.contacts',

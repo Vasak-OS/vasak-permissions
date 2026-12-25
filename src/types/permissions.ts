@@ -29,5 +29,4 @@ export interface PortalQuestion {
 }
 
 export type Question =
-	| ({ kind: 'permission' } & PermissionRequest)
-	| ({ kind: 'portal' } & PortalQuestion);
+	({ kind: 'permission' } & PermissionRequest) | ({ kind: 'portal' } & PortalQuestion);
