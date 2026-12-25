@@ -391,6 +391,16 @@ impl PermissionService {
                 // next attempt, and the person could never settle it.
                 let _guard = self.write_lock.lock().await;
                 let mut policy = self.store.load(subject.uid).map_err(FdoError::Failed)?;
+                // Bajo el mismo lock que graba, revalidar que el recurso siga sin
+                // decidir. `agent::ask` corrió sin el lock, y Configuración (u otro
+                // diálogo) pudo haber guardado una decisión para el mismo
+                // UID+ejecutable+recurso mientras el diálogo estaba abierto. Si así
+                // fue, la respuesta del diálogo quedó superseded: se honra lo
+                // guardado y no se pisa.
+                let actual = policy.decision(&application.binary_path, resource_id);
+                if actual != Decision::Unknown {
+                    return Ok(actual.is_allowed());
+                }
                 // `true`: llegó acá porque el programa preguntó, así que va a
                 // respetar lo que se conteste aunque ningún perfil lo limite.
                 policy.record(
@@ -2615,10 +2625,16 @@ mod tests_reask {
     async fn un_recurso_de_hardware_reconcilia_el_perfil_aunque_el_conjunto_no_cambie() {
         use std::os::unix::fs::MetadataExt;
         let uid_actual = std::fs::metadata("/proc/self").map(|m| m.uid());
-        if uid_actual.unwrap_or(1) == 0 {
-            // Como root escribiría un perfil real en /etc/apparmor.d.
-            return;
-        }
+        // Como root `aplicar` escribiría un perfil real en /etc/apparmor.d y la
+        // llamada podría salir bien, así que la prueba no distinguiría el guard
+        // viejo del nuevo. Volver con éxito acá la dejaría pasar en falso: se
+        // falla fuerte y se pide correrla sin privilegios (como lo hace el CI).
+        assert_ne!(
+            uid_actual.expect("no se pudo leer el uid propio"),
+            0,
+            "esta prueba exige correr SIN root: bajo root `aplicar` escribe en \
+             /etc/apparmor.d y el resultado no demuestra nada"
+        );
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
         let uid = 1000;
@@ -2642,5 +2658,110 @@ mod tests_reask {
             error.to_string().contains("no se pudo aplicar"),
             "falló por otra razón: {error}"
         );
+    }
+
+    /// Agente falso: antes de contestar `true` al diálogo, graba `Denied` en el
+    /// almacén para el mismo ejecutable y recurso, como si Configuración hubiera
+    /// guardado una decisión mientras el diálogo seguía abierto.
+    struct AgenteQueNiegaAntesDeResponder {
+        almacen: PolicyStore,
+        uid: u32,
+        binary: String,
+    }
+
+    #[zbus::interface(name = "ar.net.vasak.os.PermissionAgent")]
+    impl AgenteQueNiegaAntesDeResponder {
+        async fn request_permission(&self, _payload: &str) -> bool {
+            let mut policy = self.almacen.load(self.uid).unwrap();
+            policy.record(&app(&self.binary), "second-screen", Decision::Denied, true);
+            self.almacen.save(self.uid, &policy).unwrap();
+            true
+        }
+    }
+
+    /// Un `Denied` guardado mientras el diálogo estaba abierto sobrevive: la
+    /// respuesta `Allow` del diálogo no lo pisa y la llamada pendiente devuelve
+    /// lo guardado. Sin la revalidación bajo el lock, `decide` grababa `Allowed`
+    /// encima y devolvía `true`.
+    #[tokio::test]
+    async fn una_decision_guardada_mientras_el_dialogo_esta_abierto_no_se_pisa() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = unsafe { libc::getuid() };
+        let subject = PinnedCaller::capture(std::process::id(), uid).unwrap();
+        let binary = subject.binary_path();
+
+        // Conexión punto a punto entre el servicio y el agente falso: sin bus.
+        let (lado_servicio, lado_agente) = tokio::net::UnixStream::pair().unwrap();
+        let agente = AgenteQueNiegaAntesDeResponder {
+            almacen: PolicyStore::at(dir.path().to_path_buf()),
+            uid,
+            binary: binary.clone(),
+        };
+        let guid = zbus::Guid::generate();
+        let (servidor, conexion) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(lado_agente)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .serve_at("/agente", agente)
+                .unwrap()
+                .build(),
+            zbus::connection::Builder::unix_stream(lado_servicio)
+                .p2p()
+                .build(),
+        )
+        .unwrap();
+        service
+            .agents
+            .lock()
+            .await
+            .register(
+                uid,
+                vasak_permissions_protocol::AGENT_BINARY,
+                ":1.99".into(),
+                "/agente".into(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            service
+                .store
+                .load(uid)
+                .unwrap()
+                .decision(&binary, "second-screen"),
+            Decision::Unknown,
+            "arranca sin decidir, así que `decide` abre el diálogo"
+        );
+
+        let permitido = service
+            .decide(&conexion, &subject, "second-screen", String::new())
+            .await
+            .unwrap();
+
+        assert!(
+            !permitido,
+            "la llamada pendiente tiene que devolver el Denied guardado"
+        );
+        assert_eq!(
+            service
+                .store
+                .load(uid)
+                .unwrap()
+                .decision(&binary, "second-screen"),
+            Decision::Denied,
+            "el Allow del diálogo no puede pisar el Denied guardado"
+        );
+        drop(servidor);
+    }
+
+    /// El salteo de `reconciliar_excepcion` se decide por recurso, y eso no
+    /// depende del usuario que corre la prueba: los de hardware viven en el
+    /// perfil, los de consentimiento no.
+    #[test]
+    fn solo_los_recursos_de_hardware_afectan_el_perfil() {
+        assert!(excepcion::afecta_el_perfil("camera"));
+        assert!(!excepcion::afecta_el_perfil("second-screen"));
+        assert!(!excepcion::afecta_el_perfil("recurso-inexistente"));
     }
 }

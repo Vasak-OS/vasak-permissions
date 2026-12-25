@@ -240,7 +240,23 @@ const DIRECTORIO: &str = "/etc/apparmor.d";
 /// perfil general vuelve a ser el que engancha, que es exactamente el estado
 /// original.
 pub fn aplicar(binary_path: &str, permitidos: &[Resource]) -> Result<(), String> {
-    let archivo = std::path::Path::new(DIRECTORIO).join(nombre_de(binary_path));
+    aplicar_en(std::path::Path::new(DIRECTORIO), binary_path, permitidos)
+}
+
+/// El cuerpo de [`aplicar`] con el directorio como parámetro.
+///
+/// Existe sólo para poder dirigir la escritura a un directorio de prueba en
+/// lugar de [`DIRECTORIO`] —que exige root y escribiría un perfil real—, así se
+/// puede ejercitar la restauración tras un `write` fallido sin tocar
+/// `/etc/apparmor.d`. [`aplicar`] es el envoltorio que le pasa [`DIRECTORIO`];
+/// el comportamiento es idéntico, el único cambio es que el directorio es un
+/// parámetro.
+pub(crate) fn aplicar_en(
+    directorio: &std::path::Path,
+    binary_path: &str,
+    permitidos: &[Resource],
+) -> Result<(), String> {
+    let archivo = directorio.join(nombre_de(binary_path));
 
     if permitidos.is_empty() {
         if !archivo.exists() {
@@ -267,8 +283,14 @@ pub fn aplicar(binary_path: &str, permitidos: &[Resource]) -> Result<(), String>
         Err(e) => return Err(format!("no se pudo leer {}: {e}", archivo.display())),
     };
 
-    std::fs::write(&archivo, contenido)
-        .map_err(|e| format!("no se pudo escribir {}: {e}", archivo.display()))?;
+    // `write` puede truncar el archivo antes de fallar (ENOSPC, error de E/S):
+    // si se propaga el error sin más, en disco queda un perfil a medias que el
+    // cargador del sistema tomaría en el próximo arranque. Se restaura `previo`
+    // antes de devolver el error.
+    if let Err(e) = std::fs::write(&archivo, contenido) {
+        restaurar_archivo(&archivo, previo.as_deref());
+        return Err(format!("no se pudo escribir {}: {e}", archivo.display()));
+    }
 
     if let Err(error) = cargar(&archivo) {
         // El parser rechazó el perfil: el kernel sigue con el de antes, así que
@@ -816,6 +838,69 @@ mod tests {
 
     /// Si el archivo no existía antes, restaurar lo borra: no puede quedar un
     /// perfil rechazado que el cargador tomaría al arrancar.
+    /// Si la escritura del perfil nuevo falla a mitad de camino (disco lleno,
+    /// error de E/S), el archivo ya quedó truncado: `aplicar_en` tiene que
+    /// devolverlo a su contenido previo exacto antes de dar el error, o el
+    /// cargador del sistema tomaría un perfil a medias en el próximo arranque.
+    ///
+    /// El fallo se fuerza con `RLIMIT_FSIZE` (EFBIG tras truncar). El límite es
+    /// del proceso, así que la prueba se relanza a sí misma como subproceso y el
+    /// resto de la suite no lo ve.
+    #[test]
+    fn aplicar_restaura_el_perfil_previo_si_la_escritura_falla_a_mitad() {
+        const MARCA: &str = "VASAK_PRUEBA_ESCRITURA_EFBIG";
+        const NOMBRE: &str =
+            "excepcion::tests::aplicar_restaura_el_perfil_previo_si_la_escritura_falla_a_mitad";
+
+        if std::env::var_os(MARCA).is_none() {
+            let salida = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NOMBRE, "--exact", "--nocapture", "--test-threads=1"])
+                .env(MARCA, "1")
+                .output()
+                .unwrap();
+            assert!(
+                salida.status.success(),
+                "el subproceso falló:\n{}\n{}",
+                String::from_utf8_lossy(&salida.stdout),
+                String::from_utf8_lossy(&salida.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let binario = "/usr/bin/vasak-connect";
+        let archivo = dir.path().join(nombre_de(binario));
+        // Más corto que el límite: restaurarlo tiene que poder escribirse.
+        let previo = b"perfil previo \xff\x00 con grants de otro usuario\n";
+        std::fs::write(&archivo, previo).unwrap();
+
+        let completo = perfil_para(binario, &[Resource::Camera]).unwrap();
+        assert!(
+            completo.len() > 200,
+            "el perfil nuevo tiene que exceder el límite"
+        );
+
+        // Sin SIGXFSZ ignorada, el kernel mata el proceso en vez de dar EFBIG.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limite = libc::rlimit {
+                rlim_cur: 100,
+                rlim_max: 100,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limite), 0);
+        }
+
+        let resultado = aplicar_en(dir.path(), binario, &[Resource::Camera]);
+
+        let error = resultado.expect_err("la escritura tenía que fallar");
+        assert!(error.contains("no se pudo escribir"), "otro error: {error}");
+        assert_eq!(
+            std::fs::read(&archivo).unwrap(),
+            previo,
+            "el archivo tiene que conservar exactamente el perfil previo"
+        );
+    }
+
     #[test]
     fn restaurar_archivo_sin_previo_borra_el_archivo() {
         let dir = tempfile::tempdir().unwrap();
