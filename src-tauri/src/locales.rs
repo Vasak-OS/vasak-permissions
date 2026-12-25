@@ -322,6 +322,57 @@ mod tests {
         );
     }
 
+    /// El recurso `input` (KVM del teléfono) tiene título y explicación en los
+    /// dos idiomas, y el título nombra a quien pide.
+    #[test]
+    fn el_recurso_input_tiene_sus_textos_en_los_dos_idiomas() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+        for lang in ["es", "en"] {
+            let text = std::fs::read_to_string(root.join(format!("{lang}.yml"))).unwrap();
+            let keys = catalog_keys(&text);
+            for key in ["resources.input.title", "resources.input.explanation"] {
+                assert!(keys.contains(key), "{lang}.yml: falta {key}");
+            }
+        }
+    }
+
+    /// El recurso `input` sólo da puntero, clic y desplazamiento: su texto no
+    /// puede prometer ni mencionar el teclado, o se le pide al usuario un
+    /// permiso distinto del que se concede.
+    #[test]
+    fn el_texto_del_recurso_input_no_menciona_el_teclado() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+        for lang in ["es", "en"] {
+            let text = std::fs::read_to_string(root.join(format!("{lang}.yml"))).unwrap();
+            let mut dentro = false;
+            let mut bloque = String::new();
+            for line in text.lines() {
+                if line == "  input:" {
+                    dentro = true;
+                    continue;
+                }
+                if dentro {
+                    let indent = line.len() - line.trim_start().len();
+                    if !line.trim().is_empty() && indent <= 2 {
+                        break;
+                    }
+                    bloque.push_str(&line.to_lowercase());
+                    bloque.push('\n');
+                }
+            }
+            assert!(
+                !bloque.is_empty(),
+                "{lang}.yml: no se encontró resources.input"
+            );
+            for palabra in ["teclado", "escrib", "keyboard", "type", "typing"] {
+                assert!(
+                    !bloque.contains(palabra),
+                    "{lang}.yml: el texto de input menciona «{palabra}»"
+                );
+            }
+        }
+    }
+
     /// Y que ninguna cadena entrecomillada esté mal escrita.
     ///
     /// Es lo que rompe el archivo entero desde esa línea para abajo, y sin

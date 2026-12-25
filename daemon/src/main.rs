@@ -2129,6 +2129,15 @@ mod delegation_tests {
         }
     }
 
+    /// `input` (KVM del teléfono) se acepta contra el ejecutable de
+    /// `vasak-connect`, que es quien lo consulta. Sin `decision_has_effect` el
+    /// servicio lo rechazaría con NotSupported y la decisión no se guardaría.
+    #[test]
+    fn el_servicio_acepta_el_recurso_input_para_vasak_connect() {
+        let result = check_resource("input", "/usr/bin/vasak-connect");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
     /// El historial de correo de la libreta se acepta contra su ejecutable, no
     /// se puede hacer cumplir como frontera (la base está al alcance de la misma
     /// persona) y por el portal no llega: no hay nada que guardar ahí.
