@@ -26,6 +26,7 @@ mod polkit;
 mod procesos;
 mod throttle;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -100,6 +101,68 @@ struct PermissionService {
     /// memoria y el persistido), `ReadFirewallLog` lee lo del uid del llamante y
     /// `ClearFirewallLog` lo borra.
     log: firewall::registro::FirewallLogCompartido,
+    /// Generación de la decisión de cada `(uid, ejecutable, recurso)` (#133). Un
+    /// diálogo abierto guarda la generación que había al abrirse; si cambió cuando
+    /// la respuesta vuelve, un reset de Configuración corrió en el medio y esa
+    /// respuesta ya no vale —aunque el valor haya vuelto a `Unknown`—.
+    ///
+    /// Sólo en memoria y a propósito: la carrera que cierra vive dentro de un
+    /// mismo proceso del demonio —un diálogo abierto mientras Configuración
+    /// resetea el mismo recurso—; si el demonio se reinicia no hay diálogo en
+    /// vuelo que proteger. La decisión persistida sigue siendo la fuente de
+    /// verdad; esto es sólo la guarda de concurrencia, así que no engorda el
+    /// archivo ni obliga a migrarlo.
+    ///
+    /// Cada entrada lleva su generación y un **contador de `decide` en vuelo** que
+    /// la capturaron (`EstadoGeneracion`). Una entrada no se saca mientras ese
+    /// contador sea > 0: un reset que la subió tiene que seguir visible hasta que
+    /// **todos** esos `decide` relean la generación, por más que tarden en tomar
+    /// el `write_lock` —que no tiene techo de tiempo: otra operación de
+    /// Configuración puede retenerlo esperando a `apparmor_parser`—. Por eso la
+    /// vida de una entrada se ata a las referencias pendientes y no a un reloj: un
+    /// plazo fijo podaría la generación del reset mientras el `decide` todavía
+    /// espera el lock, y la respuesta rancia volvería a colarse (#133, hallazgo de
+    /// CodeRabbit). Se usa un `std::sync::Mutex` porque las secciones críticas son
+    /// brevísimas y así el `Drop` de la guarda puede bajar el contador sin `await`,
+    /// lo que cubre también la cancelación y las salidas por error de `decide`.
+    generations: Arc<std::sync::Mutex<HashMap<GenKey, EstadoGeneracion>>>,
+}
+
+/// Clave de la generación: `(uid, ejecutable, recurso)`.
+type GenKey = (u32, String, String);
+
+/// Lo que se guarda por clave: la generación y cuántos `decide` en vuelo la
+/// capturaron. La entrada vive mientras `pendientes > 0`.
+#[derive(Default)]
+struct EstadoGeneracion {
+    /// Sube con cada reset del recurso (`RequestAgain`/`ForgetPermission`).
+    valor: u64,
+    /// `decide` que capturaron esta clave y todavía no terminaron. Mantiene viva
+    /// la entrada hasta que relean la generación bajo el `write_lock`.
+    pendientes: u32,
+}
+
+/// Mantiene viva la entrada de generación de una clave mientras un `decide` está
+/// en vuelo. Al soltarse —fin normal, `?`, o cancelación de la tarea— baja el
+/// contador de pendientes y saca la entrada si quedó en cero, de modo que el mapa
+/// quede acotado a los `decide` concurrentes y no crezca sin techo.
+struct GuardaGeneracion {
+    generations: Arc<std::sync::Mutex<HashMap<GenKey, EstadoGeneracion>>>,
+    key: GenKey,
+    /// La generación que `decide` vio al capturar: su línea base.
+    base: u64,
+}
+
+impl Drop for GuardaGeneracion {
+    fn drop(&mut self) {
+        let mut gens = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(estado) = gens.get_mut(&self.key) {
+            estado.pendientes = estado.pendientes.saturating_sub(1);
+            if estado.pendientes == 0 {
+                gens.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Rejects anything this service cannot honour.
@@ -323,6 +386,79 @@ impl PermissionService {
         });
     }
 
+    /// Lo que se usa al bloquear el mapa de generaciones: recupera un lock
+    /// envenenado en vez de propagar el pánico, porque las secciones críticas son
+    /// brevísimas y no deberían poder envenenarlo.
+    fn generaciones(&self) -> std::sync::MutexGuard<'_, HashMap<GenKey, EstadoGeneracion>> {
+        self.generations.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Captura la generación de `(uid, ejecutable, recurso)` al abrir un diálogo y
+    /// marca una referencia pendiente. Devuelve una [`GuardaGeneracion`] que, al
+    /// soltarse, baja esa referencia y saca la entrada si fue la última. Mientras
+    /// la guarda viva, un reset que suba la generación no puede desaparecer antes
+    /// de que `decide` la relea —aunque la relectura tarde porque el `write_lock`
+    /// no tiene techo de tiempo—.
+    fn capturar_generacion(
+        &self,
+        uid: u32,
+        binary_path: &str,
+        resource_id: &str,
+    ) -> GuardaGeneracion {
+        let key = (uid, binary_path.to_string(), resource_id.to_string());
+        let base = {
+            let mut gens = self.generaciones();
+            let estado = gens.entry(key.clone()).or_default();
+            estado.pendientes += 1;
+            estado.valor
+        };
+        GuardaGeneracion {
+            generations: Arc::clone(&self.generations),
+            key,
+            base,
+        }
+    }
+
+    /// La generación actual de `(uid, ejecutable, recurso)`. Mientras haya una
+    /// [`GuardaGeneracion`] viva para la clave la entrada existe; si no, es cero.
+    fn generacion_actual(&self, uid: u32, binary_path: &str, resource_id: &str) -> u64 {
+        self.generaciones()
+            .get(&(uid, binary_path.to_string(), resource_id.to_string()))
+            .map(|estado| estado.valor)
+            .unwrap_or(0)
+    }
+
+    /// Marca que la decisión de `(uid, ejecutable, recurso)` cambió de
+    /// generación. Un diálogo abierto en una generación anterior deja de poder
+    /// registrar su respuesta: un reset que corrió mientras el diálogo estaba
+    /// abierto fuerza un consentimiento nuevo, aunque el valor haya vuelto a
+    /// `Unknown`. Lo llama cada camino de reset de un recurso puntual
+    /// (`RequestAgain`).
+    ///
+    /// Sólo sube una entrada que **ya existe**: si no hay ningún `decide` en vuelo
+    /// que capturó esta clave, no hay diálogo que invalidar y no se crea nada —así
+    /// un reset sin diálogo abierto no deja basura en el mapa—.
+    fn bump_generacion(&self, uid: u32, binary_path: &str, resource_id: &str) {
+        if let Some(estado) =
+            self.generaciones()
+                .get_mut(&(uid, binary_path.to_string(), resource_id.to_string()))
+        {
+            estado.valor = estado.valor.wrapping_add(1);
+        }
+    }
+
+    /// Como [`Self::bump_generacion`] pero para **todos** los recursos de un
+    /// `(uid, ejecutable)` con un `decide` en vuelo. `ForgetPermission` olvida el
+    /// programa entero, así que invalida cualquier diálogo abierto de cualquiera de
+    /// sus recursos; igual que [`Self::bump_generacion`], no crea entradas.
+    fn bump_generaciones_de(&self, uid: u32, binary_path: &str) {
+        for ((u, b, _), estado) in self.generaciones().iter_mut() {
+            if *u == uid && b == binary_path {
+                estado.valor = estado.valor.wrapping_add(1);
+            }
+        }
+    }
+
     async fn decide(
         &self,
         connection: &Connection,
@@ -376,6 +512,19 @@ impl PermissionService {
                     return Ok(false);
                 }
 
+                // La generación de la decisión al abrir el diálogo (#133).
+                // `agent::ask` corre sin el `write_lock` y puede tardar lo que la
+                // persona tarde en contestar; si Configuración resetea este recurso
+                // en el medio, la generación cambia y la respuesta que vuelve queda
+                // rancia. Se captura ANTES de preguntar y se vuelve a comparar bajo
+                // el `write_lock`, más abajo. La guarda marca una referencia
+                // pendiente que mantiene viva la entrada hasta que esta llamada
+                // termine —por cualquier camino, incluida la cancelación—, de modo
+                // que la generación del reset no pueda desaparecer antes de la
+                // relectura por más que el lock tarde en concederse.
+                let guarda_generacion =
+                    self.capturar_generacion(subject.uid, &application.binary_path, resource_id);
+
                 let request = PermissionRequest {
                     // Este camino es el de los recursos con nombre, que no
                     // vienen de un perfil: la decisión se guarda por programa.
@@ -423,6 +572,29 @@ impl PermissionService {
                         .map_err(FdoError::Failed)?;
                     return Ok(actual.is_allowed());
                 }
+
+                // Bajo el mismo lock, la guarda de generación (#133). El bloque de
+                // arriba cubre el caso en que mientras el diálogo estaba abierto se
+                // GUARDÓ una decisión concreta; éste cubre el que falta: un reset de
+                // Configuración (`RequestAgain`/`ForgetPermission`) que borró la
+                // decisión y la dejó de vuelta en `Unknown`. Ahí `actual` vuelve a
+                // ser `Unknown` y el bloque anterior no dispara, pero la generación
+                // cambió: la respuesta del diálogo es de antes del reset y ya no
+                // vale. No se registra nada —no se pisa con una respuesta rancia— y
+                // se niega este intento; el próximo chequeo queda `Unknown` y vuelve
+                // a preguntar, que es el consentimiento nuevo que el reset pedía.
+                let generacion_ahora =
+                    self.generacion_actual(subject.uid, &application.binary_path, resource_id);
+                if generacion_ahora != guarda_generacion.base {
+                    tracing::info!(
+                        "Un reset de '{resource_id}' para {} corrió con el diálogo \
+                         abierto; se descarta la respuesta vieja y se vuelve a \
+                         preguntar en el próximo chequeo",
+                        application.binary_path
+                    );
+                    return Ok(false);
+                }
+
                 // `true`: llegó acá porque el programa preguntó, así que va a
                 // respetar lo que se conteste aunque ningún perfil lo limite.
                 policy.record(
@@ -507,6 +679,13 @@ impl PermissionService {
         // las demás decisiones; acá se saca una sola, para que el próximo chequeo
         // quede `Unknown` y vuelva a preguntar sin perder lo demás.
         let _guard = self.write_lock.lock().await;
+        // Un re-pedido es un reset (#133): sube la generación bajo el mismo lock
+        // que `decide` usa para grabar, para que cualquier diálogo abierto de este
+        // recurso descarte su respuesta. Se sube siempre, incluso si no había
+        // decisión que olvidar: el diálogo pudo haber dejado el recurso en
+        // `Unknown` sin que forget_resource tenga nada que sacar, y su respuesta
+        // igual tiene que caer.
+        self.bump_generacion(uid, binary_path, resource_id);
         let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
         if policy.forget_resource(binary_path, resource_id) {
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
@@ -938,6 +1117,11 @@ impl PermissionService {
         polkit::authorize(connection, &caller).await?;
 
         let _guard = self.write_lock.lock().await;
+        // Olvidar el programa entero también es un reset (#133): sube la
+        // generación de todos sus recursos, para que un diálogo abierto de
+        // cualquiera de ellos descarte su respuesta en vez de volver a escribirla
+        // sobre el `Unknown` que este olvido deja.
+        self.bump_generaciones_de(caller.uid, &binary_path);
         let mut policy = self.store.load(caller.uid).map_err(FdoError::Failed)?;
         policy.forget(&binary_path);
 
@@ -1562,6 +1746,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dominios: Arc::clone(&dominios),
         dns: Arc::clone(&dns),
         log: Arc::clone(&log),
+        generations: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
 
     let connection = service_bus()?
@@ -1887,6 +2072,7 @@ mod tests_interfaz {
             dominios: firewall::dominio::dominios_bloqueados_nuevo(Default::default()),
             dns: firewall::dns::modelo_dns_nuevo(),
             log: firewall::registro::nuevo(std::path::Path::new("/nonexistent"), false),
+            generations: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -2142,6 +2328,7 @@ mod tests_reask {
             dominios: firewall::dominio::dominios_bloqueados_nuevo(Default::default()),
             dns: firewall::dns::modelo_dns_nuevo(),
             log: firewall::registro::nuevo(std::path::Path::new("/nonexistent"), false),
+            generations: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -2830,6 +3017,265 @@ mod tests_reask {
             "la decisión del usuario supersede la procedencia observada"
         );
         assert!(pregunta(&politica, &binary));
+    }
+
+    /// Cómo resetea el agente falso el recurso mientras su diálogo está abierto.
+    #[derive(Clone, Copy)]
+    enum ResetConcurrente {
+        /// `RequestAgain`: el camino real de `reask`.
+        VolverAPedir,
+        /// `ForgetPermission`: olvida el programa entero (sin el polkit, que
+        /// necesita un bus), subiendo la generación como lo hace el método real.
+        OlvidarPrograma,
+    }
+
+    /// Agente falso: antes de contestar `true` al diálogo, resetea el recurso
+    /// por el camino real que sube la generación, de modo que el almacén queda
+    /// en `Unknown` (el valor con el que arrancó) pero el consentimiento que
+    /// está por llegar ya es de una decisión anterior.
+    struct AgenteQueResetea {
+        servicio: Arc<PermissionService>,
+        uid: u32,
+        binary: String,
+        recurso: &'static str,
+        reset: ResetConcurrente,
+        /// Si está, tras el reset toma el `write_lock` y se lo entrega a la
+        /// prueba, que lo retiene mientras quiera: así la toma de `decide`
+        /// después del diálogo queda demorada sin dormir.
+        retener_lock: std::sync::Mutex<
+            Option<tokio::sync::oneshot::Sender<tokio::sync::OwnedMutexGuard<()>>>,
+        >,
+    }
+
+    #[zbus::interface(name = "ar.net.vasak.os.PermissionAgent")]
+    impl AgenteQueResetea {
+        async fn request_permission(&self, _payload: &str) -> bool {
+            match self.reset {
+                ResetConcurrente::VolverAPedir => {
+                    self.servicio
+                        .reask(
+                            self.uid,
+                            &self.binary,
+                            self.recurso,
+                            std::time::Instant::now(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                ResetConcurrente::OlvidarPrograma => {
+                    let _guard = self.servicio.write_lock.lock().await;
+                    self.servicio.bump_generaciones_de(self.uid, &self.binary);
+                    let mut policy = self.servicio.store.load(self.uid).unwrap();
+                    policy.forget(&self.binary);
+                    self.servicio.store.save(self.uid, &policy).unwrap();
+                }
+            }
+            let entrega = self.retener_lock.lock().unwrap().take();
+            if let Some(entrega) = entrega {
+                let guarda = Arc::clone(&self.servicio.write_lock).lock_owned().await;
+                let _ = entrega.send(guarda);
+            }
+            true
+        }
+    }
+
+    /// Corre `decide` con el diálogo contestado `true` y un reset concurrente
+    /// del recurso mientras está abierto. Devuelve lo que devolvió `decide` y la
+    /// política resultante.
+    async fn decidir_con_reset_concurrente(
+        recurso: &'static str,
+        reset: ResetConcurrente,
+    ) -> (bool, policy::UserPolicy, String) {
+        decidir_con_reset_y_lock(recurso, reset, false).await
+    }
+
+    /// Como [`decidir_con_reset_concurrente`]; con `retener_lock`, el
+    /// `write_lock` queda tomado tras el reset y la prueba lo suelta recién
+    /// después de mucha actividad sobre el mapa de generaciones, para que
+    /// `decide` espere el lock un buen rato antes de revalidar.
+    async fn decidir_con_reset_y_lock(
+        recurso: &'static str,
+        reset: ResetConcurrente,
+        retener_lock: bool,
+    ) -> (bool, policy::UserPolicy, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(servicio_con_almacen(&dir));
+        let uid = unsafe { libc::getuid() };
+        let subject = PinnedCaller::capture(std::process::id(), uid).unwrap();
+        let binary = subject.binary_path();
+
+        let (lado_servicio, lado_agente) = tokio::net::UnixStream::pair().unwrap();
+        let (entrega, recibe) = tokio::sync::oneshot::channel();
+        let agente = AgenteQueResetea {
+            servicio: service.clone(),
+            uid,
+            binary: binary.clone(),
+            recurso,
+            reset,
+            retener_lock: std::sync::Mutex::new(retener_lock.then_some(entrega)),
+        };
+        let guid = zbus::Guid::generate();
+        let (servidor, conexion) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(lado_agente)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .serve_at("/agente", agente)
+                .unwrap()
+                .build(),
+            zbus::connection::Builder::unix_stream(lado_servicio)
+                .p2p()
+                .build(),
+        )
+        .unwrap();
+        service
+            .agents
+            .lock()
+            .await
+            .register(
+                uid,
+                vasak_permissions_protocol::AGENT_BINARY,
+                ":1.99".into(),
+                "/agente".into(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            service.store.load(uid).unwrap().decision(&binary, recurso),
+            Decision::Unknown,
+            "arranca sin decidir, así que `decide` abre el diálogo"
+        );
+
+        let decidir = service.decide(&conexion, &subject, recurso, String::new());
+        let demorar_el_lock = async {
+            if !retener_lock {
+                return;
+            }
+            // El agente ya reseteó y nos pasó el lock: `decide` no puede avanzar.
+            let guarda = recibe.await.unwrap();
+            for i in 0..200 {
+                // Otros `decide` van y vienen sobre otras claves, y el reloj
+                // pasa: nada de eso puede borrar la entrada del reset.
+                drop(service.capturar_generacion(uid, &format!("/tmp/otro{i}"), "camera"));
+                tokio::task::yield_now().await;
+                assert_ne!(
+                    service.generacion_actual(uid, &binary, recurso),
+                    0,
+                    "la generación subida por el reset sigue viva mientras `decide` espera"
+                );
+            }
+            drop(guarda);
+        };
+        let (permitido, ()) = tokio::join!(decidir, demorar_el_lock);
+        let permitido = permitido.unwrap();
+        let politica = service.store.load(uid).unwrap();
+        drop(servidor);
+        (permitido, politica, binary)
+    }
+
+    /// Un re-pedido (`RequestAgain`) que corre mientras el diálogo está abierto
+    /// deja el recurso en `Unknown`; la respuesta que llega después es de una
+    /// decisión anterior y no se graba. Sin la generación, `decide` veía
+    /// `Unknown` (la guarda de #130 sólo cubre `!= Unknown`) y grababa `Allowed`.
+    #[tokio::test]
+    async fn un_reset_mientras_el_dialogo_esta_abierto_descarta_la_respuesta_vieja() {
+        let (permitido, politica, binary) =
+            decidir_con_reset_concurrente("camera", ResetConcurrente::VolverAPedir).await;
+
+        assert_eq!(
+            politica.decision(&binary, "camera"),
+            Decision::Unknown,
+            "la respuesta del diálogo viejo no puede grabarse tras el reset"
+        );
+        assert!(
+            !permitido,
+            "la llamada pendiente no puede conceder con una respuesta descartada"
+        );
+    }
+
+    /// Lo mismo cuando el reset es `ForgetPermission`: olvidar el programa
+    /// entero invalida el diálogo abierto de cualquiera de sus recursos.
+    #[tokio::test]
+    async fn olvidar_el_programa_mientras_el_dialogo_esta_abierto_descarta_la_respuesta_vieja() {
+        let (permitido, politica, binary) =
+            decidir_con_reset_concurrente("camera", ResetConcurrente::OlvidarPrograma).await;
+
+        assert_eq!(
+            politica.decision(&binary, "camera"),
+            Decision::Unknown,
+            "la respuesta del diálogo viejo no puede grabarse tras olvidar el programa"
+        );
+        assert!(!permitido);
+    }
+
+    /// La demora del `write_lock` no reabre el bug: la espera tras el diálogo no
+    /// tiene techo (otra operación de Configuración puede retenerlo), y aun así
+    /// la respuesta vieja se descarta porque la generación subida por el reset
+    /// sigue viva mientras `decide` está en vuelo.
+    #[tokio::test]
+    async fn la_espera_del_lock_tras_el_dialogo_no_deja_pasar_la_respuesta_vieja() {
+        let (permitido, politica, binary) =
+            decidir_con_reset_y_lock("camera", ResetConcurrente::VolverAPedir, true).await;
+
+        assert_eq!(
+            politica.decision(&binary, "camera"),
+            Decision::Unknown,
+            "con el lock contendido igual se descarta la respuesta vieja"
+        );
+        assert!(!permitido);
+    }
+
+    /// Lo mismo con el olvido del programa entero.
+    #[tokio::test]
+    async fn la_espera_del_lock_tras_olvidar_el_programa_no_deja_pasar_la_respuesta_vieja() {
+        let (permitido, politica, binary) =
+            decidir_con_reset_y_lock("camera", ResetConcurrente::OlvidarPrograma, true).await;
+
+        assert_eq!(politica.decision(&binary, "camera"), Decision::Unknown);
+        assert!(!permitido);
+    }
+
+    /// Invariante del contador de pendientes: mientras un `decide` sigue en
+    /// vuelo (la guarda viva), la generación subida por un reset no se pierde por
+    /// más accesos que haya; al terminar, la entrada se saca y el mapa queda
+    /// acotado a los `decide` en vuelo, sin reloj de por medio.
+    #[test]
+    fn la_generacion_sobrevive_mientras_hay_un_decide_en_vuelo_y_se_saca_despues() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let (uid, exe) = (1000, "/usr/bin/vasak-connect");
+
+        let guarda = service.capturar_generacion(uid, exe, "camera");
+        assert_eq!(guarda.base, 0);
+
+        service.bump_generacion(uid, exe, "camera");
+        for i in 0..100 {
+            // Otros accesos y otros `decide` pasan entremedio.
+            drop(service.capturar_generacion(uid, &format!("/tmp/x{i}"), "camera"));
+            service.bump_generacion(uid, &format!("/tmp/y{i}"), "camera");
+            assert_eq!(service.generacion_actual(uid, exe, "camera"), 1);
+        }
+        assert_ne!(service.generacion_actual(uid, exe, "camera"), guarda.base);
+
+        // Un reset sin ningún `decide` en vuelo no deja basura en el mapa.
+        service.bump_generacion(uid, "/tmp/sin-dialogo", "camera");
+        service.bump_generaciones_de(uid, "/tmp/sin-dialogo");
+        assert_eq!(service.generations.lock().unwrap().len(), 1);
+
+        // Un segundo `decide` sobre la misma clave: que el primero termine no
+        // puede sacar la entrada ni borrar el reset que el segundo todavía tiene
+        // que ver.
+        let otra = service.capturar_generacion(uid, exe, "camera");
+        assert_eq!(otra.base, 1);
+        drop(guarda);
+        assert_eq!(service.generacion_actual(uid, exe, "camera"), 1);
+
+        drop(otra);
+        assert_eq!(
+            service.generations.lock().unwrap().len(),
+            0,
+            "sin `decide` en vuelo el mapa queda vacío"
+        );
     }
 
     /// El mensaje de error tras un `save` fallido avisa que el perfil pudo
