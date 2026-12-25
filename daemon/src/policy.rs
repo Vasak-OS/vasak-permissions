@@ -1208,9 +1208,12 @@ mod tests {
         std::fs::write(dir.path().join("1000.json"), "{}").expect("write");
         let store = PolicyStore::at(dir.path().to_path_buf());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-        let resultado = store.uids_con_politica();
+        let es_err = store.uids_con_politica().is_err();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(resultado.is_err(), "esperaba Err, salió {resultado:?}");
+        assert!(
+            es_err,
+            "esperaba Err al enumerar un directorio ilegible, salió Ok"
+        );
     }
 
     /// Un archivo de ajustes dañado no se trata como «prendido»: ante la duda, el
