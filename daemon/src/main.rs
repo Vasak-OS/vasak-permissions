@@ -3125,6 +3125,35 @@ mod tests_reask {
         assert_eq!(de_1001.decision(binary, "camera"), Decision::Allowed);
     }
 
+    /// #131: la política ilegible de otro uid no rompe la reconciliación: la
+    /// unión la saltea y se conserva el grant de quien sí se puede leer.
+    #[tokio::test]
+    async fn la_politica_danada_de_otro_usuario_no_rompe_la_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/true");
+        let binary = "/usr/bin/vasak-connect";
+
+        std::fs::write(service.store.directory().join("1001.json"), b"{ no es json").unwrap();
+        conceder_y_reconciliar(&service, 1000, binary, "camera").await;
+
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        let texto = std::fs::read_to_string(&perfil).expect("el perfil tiene que existir");
+        assert!(
+            !texto.contains("deny /dev/video"),
+            "la cámara de 1000 se perdió por el archivo dañado de 1001:\n{texto}"
+        );
+
+        service
+            .olvidar_programa(1000, binary)
+            .await
+            .expect("el archivo dañado de 1001 no tiene que hacer fallar el olvido");
+        assert!(
+            !perfil.exists(),
+            "1001 no concede nada legible: el perfil se retira"
+        );
+    }
+
     /// Si retirar el perfil falla (parser stub `/bin/false`), el olvido no se da
     /// por hecho: la política no queda a medias (decisión borrada con el perfil
     /// aún concediendo). Hermética, como la anterior.

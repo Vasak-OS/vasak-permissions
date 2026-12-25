@@ -1137,6 +1137,36 @@ mod tests {
         );
     }
 
+    /// `uids_con_politica` devuelve sólo los uid de los `<uid>.json`: se saltean
+    /// los ajustes globales, los archivos de otra extensión y los nombres que no
+    /// son un uid.
+    #[test]
+    fn uids_con_politica_lista_solo_los_archivos_de_uid() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for nombre in [
+            "1000.json",
+            "0.json",
+            SETTINGS_FILE,
+            "abc.json",
+            "1001.txt",
+            "1002",
+        ] {
+            std::fs::write(dir.path().join(nombre), "{}").expect("write");
+        }
+        let store = PolicyStore::at(dir.path().to_path_buf());
+        let mut uids = store.uids_con_politica();
+        uids.sort_unstable();
+        assert_eq!(uids, vec![0, 1000]);
+    }
+
+    /// Un directorio que no existe se enumera como vacío, sin romper.
+    #[test]
+    fn uids_con_politica_de_un_directorio_inexistente_es_vacio() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = PolicyStore::at(dir.path().join("no-existe"));
+        assert!(store.uids_con_politica().is_empty());
+    }
+
     /// Un archivo de ajustes dañado no se trata como «prendido»: ante la duda, el
     /// log queda apagado (el valor seguro para un interruptor de log).
     #[test]
