@@ -129,6 +129,17 @@ fn check_resource(resource_id: &str, key: &str) -> Result<(), FdoError> {
     }
 }
 
+/// Mensaje de error cuando `store.save` falló tras aplicar el perfil. Si además
+/// falló restaurarlo, avisa que el perfil pudo quedar aplicado, sin afirmar el
+/// estado del kernel.
+fn error_tras_save_fallido(save_err: &str, restore_fallo: bool) -> String {
+    if restore_fallo {
+        format!("{save_err}; además el perfil pudo quedar aplicado: reintentá la decisión")
+    } else {
+        save_err.to_string()
+    }
+}
+
 /// Fija el proceso por el que un delegado pregunta, si puede preguntar por él.
 ///
 /// Las dos comprobaciones que separan a un delegado de cualquier otro llamante,
@@ -398,7 +409,18 @@ impl PermissionService {
                 // fue, la respuesta del diálogo quedó superseded: se honra lo
                 // guardado y no se pisa.
                 let actual = policy.decision(&application.binary_path, resource_id);
-                if actual != Decision::Unknown {
+                // Sólo una decisión AUTORITATIVA guardada mientras el diálogo estaba
+                // abierto supersede esta respuesta. Un bloqueo OBSERVADO por el audit no
+                // es consentimiento: no puede vetar el «Permitir» recién dado.
+                if actual != Decision::Unknown
+                    && !policy.is_observed_block(&application.binary_path, resource_id)
+                {
+                    // El programa preguntó: queda registrado que consulta, sin pisar
+                    // la decisión guardada.
+                    policy.record(&application, resource_id, actual, true);
+                    self.store
+                        .save(subject.uid, &policy)
+                        .map_err(FdoError::Failed)?;
                     return Ok(actual.is_allowed());
                 }
                 // `true`: llegó acá porque el programa preguntó, así que va a
@@ -598,8 +620,11 @@ impl PermissionService {
                     "No se pudo guardar la decisión de {binary_path} ni restaurar \
                      el perfil ({otro}); el sistema quedó inconsistente"
                 );
+                // El perfil pudo quedar aplicado: el llamador tiene que saberlo para
+                // reintentar, no sólo que el guardado falló.
+                return Err(FdoError::Failed(error_tras_save_fallido(&error, true)));
             }
-            return Err(FdoError::Failed(error));
+            return Err(FdoError::Failed(error_tras_save_fallido(&error, false)));
         }
         Ok(())
     }
@@ -2660,31 +2685,39 @@ mod tests_reask {
         );
     }
 
-    /// Agente falso: antes de contestar `true` al diálogo, graba `Denied` en el
-    /// almacén para el mismo ejecutable y recurso, como si Configuración hubiera
-    /// guardado una decisión mientras el diálogo seguía abierto.
-    struct AgenteQueNiegaAntesDeResponder {
+    /// Agente falso: antes de contestar `true` al diálogo, anota algo en el
+    /// almacén para el mismo ejecutable y recurso. Con `observado` simula al
+    /// AUDIT de AppArmor (un bloqueo observado, no consentimiento); sin él,
+    /// a Configuración (una decisión autoritativa que grabó `Denied` con
+    /// `pregunto=false`, como lo hace la real).
+    struct AgenteQueAnotaAntesDeResponder {
         almacen: PolicyStore,
         uid: u32,
         binary: String,
+        recurso: &'static str,
+        observado: bool,
     }
 
     #[zbus::interface(name = "ar.net.vasak.os.PermissionAgent")]
-    impl AgenteQueNiegaAntesDeResponder {
+    impl AgenteQueAnotaAntesDeResponder {
         async fn request_permission(&self, _payload: &str) -> bool {
             let mut policy = self.almacen.load(self.uid).unwrap();
-            policy.record(&app(&self.binary), "second-screen", Decision::Denied, true);
+            if self.observado {
+                policy.record_observed_block(&app(&self.binary), self.recurso);
+            } else {
+                policy.record(&app(&self.binary), self.recurso, Decision::Denied, false);
+            }
             self.almacen.save(self.uid, &policy).unwrap();
             true
         }
     }
 
-    /// Un `Denied` guardado mientras el diálogo estaba abierto sobrevive: la
-    /// respuesta `Allow` del diálogo no lo pisa y la llamada pendiente devuelve
-    /// lo guardado. Sin la revalidación bajo el lock, `decide` grababa `Allowed`
-    /// encima y devolvía `true`.
-    #[tokio::test]
-    async fn una_decision_guardada_mientras_el_dialogo_esta_abierto_no_se_pisa() {
+    /// Corre `decide` con el diálogo contestado `true` y devuelve lo que
+    /// devolvió, la política resultante y el ejecutable del llamante.
+    async fn decidir_con_anotacion_concurrente(
+        recurso: &'static str,
+        observado: bool,
+    ) -> (bool, policy::UserPolicy, String) {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
         let uid = unsafe { libc::getuid() };
@@ -2693,10 +2726,12 @@ mod tests_reask {
 
         // Conexión punto a punto entre el servicio y el agente falso: sin bus.
         let (lado_servicio, lado_agente) = tokio::net::UnixStream::pair().unwrap();
-        let agente = AgenteQueNiegaAntesDeResponder {
+        let agente = AgenteQueAnotaAntesDeResponder {
             almacen: PolicyStore::at(dir.path().to_path_buf()),
             uid,
             binary: binary.clone(),
+            recurso,
+            observado,
         };
         let guid = zbus::Guid::generate();
         let (servidor, conexion) = tokio::try_join!(
@@ -2725,34 +2760,89 @@ mod tests_reask {
             .unwrap();
 
         assert_eq!(
-            service
-                .store
-                .load(uid)
-                .unwrap()
-                .decision(&binary, "second-screen"),
+            service.store.load(uid).unwrap().decision(&binary, recurso),
             Decision::Unknown,
             "arranca sin decidir, así que `decide` abre el diálogo"
         );
 
         let permitido = service
-            .decide(&conexion, &subject, "second-screen", String::new())
+            .decide(&conexion, &subject, recurso, String::new())
             .await
             .unwrap();
+        let politica = service.store.load(uid).unwrap();
+        drop(servidor);
+        (permitido, politica, binary)
+    }
+
+    fn pregunta(politica: &policy::UserPolicy, binary: &str) -> bool {
+        politica
+            .entries()
+            .into_iter()
+            .find(|e| e.application.binary_path == binary)
+            .expect("el ejecutable tiene que estar anotado")
+            .asks
+    }
+
+    /// Un `Denied` guardado mientras el diálogo estaba abierto sobrevive: la
+    /// respuesta `Allow` del diálogo no lo pisa y la llamada pendiente devuelve
+    /// lo guardado. Sin la revalidación bajo el lock, `decide` grababa `Allowed`
+    /// encima y devolvía `true`.
+    ///
+    /// Configuración real graba con `pregunto=false`; el programa que preguntó
+    /// tiene que quedar registrado como que consulta aunque se respete lo guardado.
+    #[tokio::test]
+    async fn una_decision_guardada_mientras_el_dialogo_esta_abierto_no_se_pisa() {
+        let (permitido, politica, binary) =
+            decidir_con_anotacion_concurrente("second-screen", false).await;
 
         assert!(
             !permitido,
             "la llamada pendiente tiene que devolver el Denied guardado"
         );
         assert_eq!(
-            service
-                .store
-                .load(uid)
-                .unwrap()
-                .decision(&binary, "second-screen"),
+            politica.decision(&binary, "second-screen"),
             Decision::Denied,
             "el Allow del diálogo no puede pisar el Denied guardado"
         );
-        drop(servidor);
+        assert!(
+            pregunta(&politica, &binary),
+            "el programa preguntó: tiene que quedar anotado como que consulta"
+        );
+    }
+
+    /// Un bloqueo OBSERVADO por el audit mientras el diálogo estaba abierto no es
+    /// consentimiento: el «Permitir» del usuario gana y deja de ser observado.
+    #[tokio::test]
+    async fn un_bloqueo_observado_mientras_el_dialogo_esta_abierto_no_veta_el_permitir() {
+        let (permitido, politica, binary) = decidir_con_anotacion_concurrente("camera", true).await;
+
+        assert!(
+            permitido,
+            "el Permitir del usuario no lo veta un bloqueo observado"
+        );
+        assert_eq!(
+            politica.decision(&binary, "camera"),
+            Decision::Allowed,
+            "queda lo que contestó el usuario"
+        );
+        assert!(
+            !politica.is_observed_block(&binary, "camera"),
+            "la decisión del usuario supersede la procedencia observada"
+        );
+        assert!(pregunta(&politica, &binary));
+    }
+
+    /// El mensaje de error tras un `save` fallido avisa que el perfil pudo
+    /// quedar aplicado sólo si además falló restaurarlo.
+    #[test]
+    fn el_error_tras_un_save_fallido_avisa_si_el_perfil_pudo_quedar_aplicado() {
+        let con_fallo = error_tras_save_fallido("disco lleno", true);
+        assert!(
+            con_fallo.contains("pudo quedar aplicado"),
+            "no avisa del perfil: {con_fallo}"
+        );
+        assert!(con_fallo.contains("disco lleno"));
+        assert_eq!(error_tras_save_fallido("disco lleno", false), "disco lleno");
     }
 
     /// El salteo de `reconciliar_excepcion` se decide por recurso, y eso no

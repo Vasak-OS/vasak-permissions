@@ -664,8 +664,9 @@ pub(crate) async fn registrar_el_intento(
     }
     // `false`: esto no lo preguntó nadie, se observó un bloqueo del
     // kernel. Es lo que distingue una aplicación confinada por un perfil de
-    // una que consulta y respeta la respuesta.
-    politica.record(aplicacion, resource_id, Decision::Denied, false);
+    // una que consulta y respeta la respuesta. Se anota la procedencia observada
+    // para que un «Permitir» posterior del diálogo no quede vetado por este bloqueo.
+    politica.record_observed_block(aplicacion, resource_id);
     if let Err(error) = store.save(uid, &politica) {
         tracing::warn!(
             "No se pudo anotar el bloqueo de {}: {error}",
@@ -923,6 +924,10 @@ mod tests {
         assert_eq!(
             politica.decision("/home/x/a.AppImage", "camera"),
             Decision::Denied
+        );
+        assert!(
+            politica.is_observed_block("/home/x/a.AppImage", "camera"),
+            "el bloqueo se anota con procedencia observada"
         );
     }
 
