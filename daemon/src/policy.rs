@@ -32,6 +32,12 @@ struct StoredApplication {
     asks: bool,
     /// Resource id → decision.
     decisions: BTreeMap<String, Decision>,
+    /// Recursos cuya decisión actual proviene de un bloqueo OBSERVADO por el audit
+    /// de AppArmor, no de una decisión autoritativa (usuario/Configuración/diálogo).
+    /// Se anota para mostrar que el programa quiso el recurso y no lo tuvo; NO es
+    /// consentimiento, así que no debe vetar un «Permitir» de un diálogo.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    observed_blocks: BTreeSet<String>,
 }
 
 /// Everything decided for one user, keyed by the program's executable path.
@@ -83,6 +89,7 @@ impl UserPolicy {
                 provenance: application.provenance,
                 asks: false,
                 decisions: BTreeMap::new(),
+                observed_blocks: BTreeSet::new(),
             });
 
         // Refresh the descriptive fields: a program can be renamed, or moved
@@ -94,6 +101,27 @@ impl UserPolicy {
         entry.asks = entry.asks || pregunto;
 
         entry.decisions.insert(resource_id.to_string(), decision);
+        // Una decisión explícita —diálogo o Configuración— supersede cualquier bloqueo
+        // observado previo: deja de ser procedencia observada.
+        entry.observed_blocks.remove(resource_id);
+    }
+
+    /// Anota un bloqueo OBSERVADO por el audit: `Denied` + marca de procedencia observada.
+    pub fn record_observed_block(&mut self, application: &Application, resource_id: &str) {
+        self.record(application, resource_id, Decision::Denied, false);
+        self.applications
+            .get_mut(&application.binary_path)
+            .expect("record acaba de crear la entrada")
+            .observed_blocks
+            .insert(resource_id.to_string());
+    }
+
+    /// Dice si la decisión actual de este recurso proviene de un bloqueo OBSERVADO
+    /// por el audit y no de una decisión autoritativa.
+    pub fn is_observed_block(&self, binary_path: &str, resource_id: &str) -> bool {
+        self.applications
+            .get(binary_path)
+            .is_some_and(|app| app.observed_blocks.contains(resource_id))
     }
 
     /// Los ejecutables con el kill-switch de red **prendido**: decisión `Denied`

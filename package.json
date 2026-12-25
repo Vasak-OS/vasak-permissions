@@ -1,7 +1,7 @@
 {
   "name": "vasak-permissions-agent",
   "private": true,
-  "version": "0.27.11",
+  "version": "0.27.13",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",

@@ -42,3 +42,7 @@ futures-util = "0.3"
 proptest = "1"
 
 tempfile = "3"
+
+# Conexión punto a punto (sin bus) entre el servicio y un agente falso, para
+# probar `decide` de punta a punta sin un dbus-daemon en la CI.
+zbus = { workspace = true, features = ["p2p"] }

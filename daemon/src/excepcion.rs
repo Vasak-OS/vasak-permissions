@@ -240,7 +240,23 @@ const DIRECTORIO: &str = "/etc/apparmor.d";
 /// perfil general vuelve a ser el que engancha, que es exactamente el estado
 /// original.
 pub fn aplicar(binary_path: &str, permitidos: &[Resource]) -> Result<(), String> {
-    let archivo = std::path::Path::new(DIRECTORIO).join(nombre_de(binary_path));
+    aplicar_en(std::path::Path::new(DIRECTORIO), binary_path, permitidos)
+}
+
+/// El cuerpo de [`aplicar`] con el directorio como parámetro.
+///
+/// Existe sólo para poder dirigir la escritura a un directorio de prueba en
+/// lugar de [`DIRECTORIO`] —que exige root y escribiría un perfil real—, así se
+/// puede ejercitar la restauración tras un `write` fallido sin tocar
+/// `/etc/apparmor.d`. [`aplicar`] es el envoltorio que le pasa [`DIRECTORIO`];
+/// el comportamiento es idéntico, el único cambio es que el directorio es un
+/// parámetro.
+pub(crate) fn aplicar_en(
+    directorio: &std::path::Path,
+    binary_path: &str,
+    permitidos: &[Resource],
+) -> Result<(), String> {
+    let archivo = directorio.join(nombre_de(binary_path));
 
     if permitidos.is_empty() {
         if !archivo.exists() {
@@ -255,9 +271,121 @@ pub fn aplicar(binary_path: &str, permitidos: &[Resource]) -> Result<(), String>
     }
 
     let contenido = perfil_para(binary_path, permitidos).map_err(|motivo| motivo.to_string())?;
-    std::fs::write(&archivo, contenido)
-        .map_err(|e| format!("no se pudo escribir {}: {e}", archivo.display()))?;
-    cargar(&archivo)
+
+    // Qué había antes de reescribir, para poder volver atrás si el parser rechaza
+    // el perfil nuevo. Sin esto, un `cargar` fallido dejaría en disco el contenido
+    // nuevo —que concede—, y el cargador del sistema lo tomaría en el próximo
+    // arranque pese al error: el perfil no se cargó ahora, pero `/etc/apparmor.d`
+    // es la fuente del arranque.
+    let previo = match std::fs::read(&archivo) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("no se pudo leer {}: {e}", archivo.display())),
+    };
+
+    // `write` puede truncar el archivo antes de fallar (ENOSPC, error de E/S):
+    // si se propaga el error sin más, en disco queda un perfil a medias que el
+    // cargador del sistema tomaría en el próximo arranque. Se restaura `previo`
+    // antes de devolver el error.
+    if let Err(e) = std::fs::write(&archivo, contenido) {
+        restaurar_archivo(&archivo, previo.as_deref());
+        return Err(format!("no se pudo escribir {}: {e}", archivo.display()));
+    }
+
+    if let Err(error) = cargar(&archivo) {
+        // El parser rechazó el perfil: el kernel sigue con el de antes, así que
+        // se devuelve el archivo a como estaba —su contenido previo, o borrado si
+        // no existía— para que disco y kernel no queden diciendo cosas distintas.
+        restaurar_archivo(&archivo, previo.as_deref());
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Devuelve el archivo del perfil a un contenido previo capturado, o lo borra si
+/// no existía. Sólo toca el archivo: se usa cuando el parser rechazó el perfil
+/// nuevo, en cuyo caso el kernel nunca cargó nada y no hay que recargarlo.
+///
+/// Un fallo al restaurar sólo se registra: ya se va a devolver el error original
+/// del parser y no queda nada mejor por hacer acá.
+fn restaurar_archivo(archivo: &std::path::Path, previo: Option<&[u8]>) {
+    let resultado = match previo {
+        Some(bytes) => std::fs::write(archivo, bytes),
+        None => match std::fs::remove_file(archivo) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            otro => otro,
+        },
+    };
+    if let Err(e) = resultado {
+        tracing::error!(
+            "no se pudo restaurar {} tras un perfil rechazado; quedó escrito un \
+             perfil que el cargador tomaría al arrancar: {e}",
+            archivo.display()
+        );
+    }
+}
+
+/// Lee el texto del perfil de excepción en disco para una ruta, si existe.
+///
+/// Se usa para capturar el estado anterior antes de reescribirlo y poder volver
+/// exactamente a él si un paso posterior falla. El perfil es machine-wide y keyed
+/// por ruta **sin uid**: puede contener grants de otros usuarios para la misma
+/// ruta que una lista derivada de la política de un solo usuario no conoce, así
+/// que recomponerlo desde esa lista los perdería. Volver al texto tal cual estaba
+/// no.
+pub fn leer_perfil(binary_path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let archivo = std::path::Path::new(DIRECTORIO).join(nombre_de(binary_path));
+    match std::fs::read(&archivo) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Restaura el perfil de una ruta a un contenido previo capturado con
+/// [`leer_perfil`], **recargándolo** en el kernel. `None` significa que no había
+/// archivo: se descarga y se borra, y el perfil general vuelve a enganchar.
+///
+/// A diferencia de reconstruir el perfil desde una lista de recursos, esto no
+/// pierde los grants de otros usuarios para la misma ruta: reescribe el texto tal
+/// cual estaba. Se usa para deshacer un `aplicar` que ya tuvo éxito cuando un
+/// paso posterior falla, por eso recarga —el kernel ya tiene el perfil nuevo—.
+pub fn restaurar_perfil(binary_path: &str, previo: Option<&[u8]>) -> Result<(), String> {
+    let archivo = std::path::Path::new(DIRECTORIO).join(nombre_de(binary_path));
+    match previo {
+        Some(bytes) => {
+            std::fs::write(&archivo, bytes)
+                .map_err(|e| format!("no se pudo restaurar {}: {e}", archivo.display()))?;
+            cargar(&archivo)
+        }
+        None => {
+            if !archivo.exists() {
+                return Ok(());
+            }
+            descargar(&archivo)?;
+            std::fs::remove_file(&archivo)
+                .map_err(|e| format!("no se pudo borrar {}: {e}", archivo.display()))
+        }
+    }
+}
+
+/// Si una decisión sobre este recurso mueve el conjunto que el perfil de AppArmor
+/// representa.
+///
+/// Sólo los recursos de [`NEGACIONES`] —cámara, micrófono, credenciales— viven en
+/// el perfil; un recurso de consentimiento —second-screen, files, web, store…— no
+/// aparece ahí, así que cambiar su decisión no tiene nada que reconciliar y
+/// alcanza con guardarla.
+///
+/// Es una pregunta distinta de [`Resource::is_enforceable`], que mira si un
+/// rechazo se puede confiar (ahí sólo cuentan la red y las cuentas): la cámara no
+/// es `is_enforceable` todavía —un programa puede pedirle a PipeWire— pero sí vive
+/// en el perfil, así que acá cuenta.
+pub fn afecta_el_perfil(resource_id: &str) -> bool {
+    match Resource::from_id(resource_id) {
+        Some(recurso) => NEGACIONES.iter().any(|(r, _)| *r == recurso),
+        None => false,
+    }
 }
 
 fn cargar(archivo: &std::path::Path) -> Result<(), String> {
@@ -690,5 +818,128 @@ mod tests {
             perfil_para(&key, &[Resource::Camera]),
             Err(Motivo::NoEsAbsoluta)
         );
+    }
+
+    /// Con un contenido previo capturado, restaurar deja el archivo EXACTO como
+    /// estaba, pisando lo que se escribió después.
+    #[test]
+    fn restaurar_archivo_devuelve_el_contenido_previo_exacto() {
+        let dir = tempfile::tempdir().unwrap();
+        let archivo = dir.path().join("vasak-perfil");
+        let viejo = b"perfil viejo \xff\x00 con otros grants\n";
+        std::fs::write(&archivo, viejo).unwrap();
+        let capturado = std::fs::read(&archivo).unwrap();
+
+        std::fs::write(&archivo, b"perfil nuevo que concede").unwrap();
+        restaurar_archivo(&archivo, Some(&capturado));
+
+        assert_eq!(std::fs::read(&archivo).unwrap(), viejo);
+    }
+
+    /// Si el archivo no existía antes, restaurar lo borra: no puede quedar un
+    /// perfil rechazado que el cargador tomaría al arrancar.
+    /// Si la escritura del perfil nuevo falla a mitad de camino (disco lleno,
+    /// error de E/S), el archivo ya quedó truncado: `aplicar_en` tiene que
+    /// devolverlo a su contenido previo exacto antes de dar el error, o el
+    /// cargador del sistema tomaría un perfil a medias en el próximo arranque.
+    ///
+    /// El fallo se fuerza con `RLIMIT_FSIZE` (EFBIG tras truncar). El límite es
+    /// del proceso, así que la prueba se relanza a sí misma como subproceso y el
+    /// resto de la suite no lo ve.
+    #[test]
+    fn aplicar_restaura_el_perfil_previo_si_la_escritura_falla_a_mitad() {
+        const MARCA: &str = "VASAK_PRUEBA_ESCRITURA_EFBIG";
+        const NOMBRE: &str =
+            "excepcion::tests::aplicar_restaura_el_perfil_previo_si_la_escritura_falla_a_mitad";
+
+        if std::env::var_os(MARCA).is_none() {
+            let salida = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NOMBRE, "--exact", "--nocapture", "--test-threads=1"])
+                .env(MARCA, "1")
+                .output()
+                .unwrap();
+            assert!(
+                salida.status.success(),
+                "el subproceso falló:\n{}\n{}",
+                String::from_utf8_lossy(&salida.stdout),
+                String::from_utf8_lossy(&salida.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let binario = "/usr/bin/vasak-connect";
+        let archivo = dir.path().join(nombre_de(binario));
+        // Más corto que el límite: restaurarlo tiene que poder escribirse.
+        let previo = b"perfil previo \xff\x00 con grants de otro usuario\n";
+        std::fs::write(&archivo, previo).unwrap();
+
+        let completo = perfil_para(binario, &[Resource::Camera]).unwrap();
+        assert!(
+            completo.len() > 200,
+            "el perfil nuevo tiene que exceder el límite"
+        );
+
+        // Sin SIGXFSZ ignorada, el kernel mata el proceso en vez de dar EFBIG.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limite = libc::rlimit {
+                rlim_cur: 100,
+                rlim_max: 100,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limite), 0);
+        }
+
+        let resultado = aplicar_en(dir.path(), binario, &[Resource::Camera]);
+
+        let error = resultado.expect_err("la escritura tenía que fallar");
+        assert!(error.contains("no se pudo escribir"), "otro error: {error}");
+        assert_eq!(
+            std::fs::read(&archivo).unwrap(),
+            previo,
+            "el archivo tiene que conservar exactamente el perfil previo"
+        );
+    }
+
+    #[test]
+    fn restaurar_archivo_sin_previo_borra_el_archivo() {
+        let dir = tempfile::tempdir().unwrap();
+        let archivo = dir.path().join("vasak-perfil");
+        std::fs::write(&archivo, b"perfil nuevo que concede").unwrap();
+
+        restaurar_archivo(&archivo, None);
+
+        assert!(!archivo.exists());
+    }
+
+    /// Restaurar «nada» sobre un archivo que ya no está no es un error ni un panic.
+    #[test]
+    fn restaurar_archivo_sin_previo_y_sin_archivo_no_falla() {
+        let dir = tempfile::tempdir().unwrap();
+        restaurar_archivo(&dir.path().join("no-existe"), None);
+    }
+
+    /// Sin perfil en disco, `leer_perfil` devuelve `None` (no un error).
+    #[test]
+    fn leer_perfil_sin_archivo_devuelve_none() {
+        let ruta = "/opt/vasak-prueba-inexistente/sin-perfil-4f9a1c";
+        assert!(matches!(leer_perfil(ruta), Ok(None)));
+    }
+
+    /// Un error de lectura distinto de «no existe» se propaga: no se confunde con
+    /// «no había perfil», o un deshacer posterior borraría uno que sí existía.
+    /// Un nombre más largo que NAME_MAX provoca ENAMETOOLONG, no NotFound.
+    #[test]
+    fn leer_perfil_propaga_un_error_distinto_de_no_encontrado() {
+        let ruta = format!("/opt/{}", "a".repeat(400));
+        assert!(leer_perfil(&ruta).is_err());
+    }
+
+    /// Restaurar «no había archivo» cuando tampoco hay archivo es un `Ok` directo,
+    /// sin invocar a `apparmor_parser`.
+    #[test]
+    fn restaurar_perfil_sin_previo_y_sin_archivo_es_ok() {
+        let ruta = "/opt/vasak-prueba-inexistente/sin-perfil-4f9a1c";
+        assert_eq!(restaurar_perfil(ruta, None), Ok(()));
     }
 }

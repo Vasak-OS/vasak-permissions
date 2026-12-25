@@ -13,6 +13,11 @@ export const KNOWN_RESOURCES = [
 	'camera',
 	'microphone',
 	'screen-capture',
+	// Usar un teléfono o una tablet como segunda pantalla extendida del
+	// escritorio. Lo pide `vasak-connect` y lo hace cumplir él mismo consultando
+	// este permiso: es consentimiento, no una frontera del sistema (igual que
+	// `files` y `web`).
+	'second-screen',
 	'location',
 	'input-capture',
 	'account.email',
