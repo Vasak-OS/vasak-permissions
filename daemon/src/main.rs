@@ -46,6 +46,19 @@ use vasak_permissions_protocol::{
 
 struct PermissionService {
     store: PolicyStore,
+    /// Dónde viven los perfiles de excepción de AppArmor: `/etc/apparmor.d` en
+    /// producción. Inyectable igual que `store`, para poder dirigir la
+    /// reconciliación del perfil a un directorio de prueba y ejercitar el camino
+    /// que lo aplica, lo lee y lo deshace sin tocar el `/etc/apparmor.d` real ni
+    /// exigir root. Todas las operaciones sobre el perfil pasan por acá, así que
+    /// aplicar y deshacer miran siempre el mismo lugar.
+    apparmor_dir: std::path::PathBuf,
+    /// El binario que carga y descarga perfiles: `apparmor_parser` en
+    /// producción. Inyectable junto con `apparmor_dir` para que las pruebas
+    /// usen un stub determinista (`/bin/true`, `/bin/false`) en vez de depender
+    /// del `apparmor_parser` del sistema, que puede no estar o portarse distinto
+    /// según el entorno. No cambia el comportamiento de producción.
+    apparmor_parser: std::path::PathBuf,
     agents: SharedAgents,
     /// Serialises the read-modify-write of a policy file. Two programs asking
     /// at the same moment would otherwise each load the file, record their own
@@ -769,9 +782,10 @@ impl PermissionService {
         // por ruta SIN uid: puede tener grants de otro usuario que una lista
         // derivada de la política de QUIEN llama no conoce, así que se vuelve al
         // texto exacto y no a esa lista, que los borraría (#131).
-        let perfil_previo = excepcion::leer_perfil(binary_path).map_err(|e| {
-            FdoError::Failed(format!("no se pudo leer el perfil de {binary_path}: {e}"))
-        })?;
+        let perfil_previo =
+            excepcion::leer_perfil_en(&self.apparmor_dir, binary_path).map_err(|e| {
+                FdoError::Failed(format!("no se pudo leer el perfil de {binary_path}: {e}"))
+            })?;
 
         // Primero el perfil, después el archivo de decisiones.
         //
@@ -784,7 +798,12 @@ impl PermissionService {
         // quien pidió el cambio, que es lo que corresponde. Y si lo que falla
         // es el guardado, se deshace el perfil para que el kernel y el disco no
         // queden diciendo cosas distintas.
-        if let Err(error) = excepcion::aplicar(binary_path, ahora) {
+        if let Err(error) = excepcion::aplicar_en(
+            &self.apparmor_dir,
+            &self.apparmor_parser,
+            binary_path,
+            ahora,
+        ) {
             tracing::warn!("No se pudo aplicar el perfil de {binary_path}: {error}");
             return Err(FdoError::Failed(format!(
                 "la decisión no se guardó porque no se pudo aplicar: {error}"
@@ -792,7 +811,12 @@ impl PermissionService {
         }
 
         if let Err(error) = self.store.save(uid, policy) {
-            if let Err(otro) = excepcion::restaurar_perfil(binary_path, perfil_previo.as_deref()) {
+            if let Err(otro) = excepcion::restaurar_perfil_en(
+                &self.apparmor_dir,
+                &self.apparmor_parser,
+                binary_path,
+                perfil_previo.as_deref(),
+            ) {
                 // Deshacer también falló. Se registra fuerte: el perfil quedó
                 // en un estado que el archivo de decisiones no describe.
                 tracing::error!(
@@ -1131,7 +1155,49 @@ impl PermissionService {
         // sobre el `Unknown` que este olvido deja.
         self.bump_generaciones_de(uid, binary_path);
         let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
+
+        // Qué recursos de hardware (cámara/micrófono/credenciales) tenía
+        // concedidos ANTES de olvidar. Son los únicos que viven en el perfil de
+        // AppArmor, así que son los que dejaron una excepción en disco. Se mira
+        // antes del `forget`, que borra las decisiones.
+        //
+        // Una identidad del portal no es una ruta de ejecutable: nunca tuvo
+        // perfil —`set_permission` la guarda antes de tocar AppArmor por la misma
+        // razón—, así que no hay nada que reconciliar y olvidar sólo borra la
+        // decisión. Saltearla acá además evita intentar leer un perfil cuyo
+        // nombre, derivado de un `app_id` largo, podría exceder `NAME_MAX` y
+        // hacer fallar el olvido sin necesidad.
+        let tenia_excepcion = if vasak_permissions_protocol::is_portal_key(binary_path) {
+            Vec::new()
+        } else {
+            excepcion::permitidos_de(&policy, binary_path)
+        };
+
         policy.forget(binary_path);
+
+        // Olvidar deja la política en `Unknown` para todo el programa, pero el
+        // perfil de AppArmor es un archivo aparte: si había una excepción de
+        // hardware, el perfil sigue concediendo (`/dev/video*`, el micrófono, las
+        // credenciales) a nivel kernel hasta la próxima decisión explícita del
+        // mismo ejecutable (#132). Hay que retirarla acá también.
+        //
+        // Se reconcilia por el MISMO camino que una decisión de Configuración: el
+        // conjunto nuevo —`permitidos_de` tras olvidar— es vacío, así que
+        // `aplicar` borra el perfil y el general vuelve a enganchar, y
+        // `reconciliar_excepcion` deja perfil y decisión consistentes (si no se
+        // puede retirar el perfil, no se da el olvido por hecho). El `resource_id`
+        // es uno de los recursos que SÍ vivían en el perfil: le dice a
+        // `reconciliar_excepcion` que el cambio lo toca; el perfil se reconstruye
+        // desde el conjunto completo, no desde ese id.
+        //
+        // Si no tenía ninguna excepción de hardware, no hay perfil que tocar y
+        // alcanza con guardar el olvido.
+        if let Some(recurso) = tenia_excepcion.first() {
+            let ahora = excepcion::permitidos_de(&policy, binary_path);
+            return self
+                .reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
+                .await;
+        }
         self.store.save(uid, &policy).map_err(FdoError::Failed)
     }
 
@@ -1739,6 +1805,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let service = PermissionService {
         store,
+        apparmor_dir: std::path::PathBuf::from(excepcion::DIRECTORIO),
+        apparmor_parser: std::path::PathBuf::from("apparmor_parser"),
         agents: Arc::clone(&agents),
         write_lock,
         throttle: Arc::new(Mutex::new(PromptThrottle::default())),
@@ -2065,6 +2133,10 @@ mod tests_interfaz {
     fn un_servicio() -> PermissionService {
         PermissionService {
             store: PolicyStore::new(),
+            // Una ruta que no existe y nunca se escribe: estos tests no ejercen
+            // la reconciliación con un perfil real, igual que `log`.
+            apparmor_dir: std::path::PathBuf::from("/nonexistent/apparmor.d"),
+            apparmor_parser: std::path::PathBuf::from("apparmor_parser"),
             agents: Arc::new(Mutex::new(AgentRegistry::default())),
             write_lock: Arc::new(Mutex::new(())),
             throttle: Arc::new(Mutex::new(PromptThrottle::default())),
@@ -2319,8 +2391,17 @@ mod tests_reask {
     /// Un servicio con un almacén en un directorio temporal: `un_servicio`
     /// apunta a `/var/lib`, que no se puede escribir en una prueba.
     fn servicio_con_almacen(dir: &tempfile::TempDir) -> PermissionService {
+        // Un directorio de perfiles aparte del almacén, vacío: los tests que
+        // ejercen la reconciliación escriben ahí el perfil que quieren ver
+        // retirar, sin tocar el `/etc/apparmor.d` real.
+        let apparmor_dir = dir.path().join("apparmor.d");
+        std::fs::create_dir_all(&apparmor_dir).unwrap();
         PermissionService {
             store: PolicyStore::at(dir.path().to_path_buf()),
+            apparmor_dir,
+            // El parser real por omisión (las pruebas que ejercen la
+            // reconciliación lo pisan con un stub determinista).
+            apparmor_parser: std::path::PathBuf::from("apparmor_parser"),
             agents: Arc::new(Mutex::new(AgentRegistry::default())),
             write_lock: Arc::new(Mutex::new(())),
             throttle: Arc::new(Mutex::new(PromptThrottle::default())),
@@ -2874,6 +2955,171 @@ mod tests_reask {
         assert!(
             error.to_string().contains("no se pudo aplicar"),
             "falló por otra razón: {error}"
+        );
+    }
+
+    /// #132: olvidar un programa con cámara concedida tiene que retirar su
+    /// perfil de excepción de AppArmor, no sólo borrar la decisión. Hermética:
+    /// el parser es un stub (`/bin/true`, descarga con éxito), así que no depende
+    /// del `apparmor_parser` del sistema ni de correr con o sin root. Con el
+    /// código viejo (`forget` + `save`) el perfil seguía en disco concediendo a
+    /// nivel kernel.
+    #[tokio::test]
+    async fn olvidar_un_programa_con_camara_concedida_retira_su_perfil() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/true");
+        let uid = 1000;
+        let binary = "/usr/bin/vasak-connect";
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(binary), "camera", Decision::Allowed, true);
+        service.store.save(uid, &policy).unwrap();
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        std::fs::write(&perfil, b"# perfil de excepcion de prueba\n").unwrap();
+
+        service
+            .olvidar_programa(uid, binary)
+            .await
+            .expect("con el parser descargando bien, olvidar tiene que salir bien");
+
+        assert!(
+            !perfil.exists(),
+            "el perfil de excepción tenía que retirarse"
+        );
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(policy.decision(binary, "camera"), Decision::Unknown);
+    }
+
+    /// Si retirar el perfil falla (parser stub `/bin/false`), el olvido no se da
+    /// por hecho: la política no queda a medias (decisión borrada con el perfil
+    /// aún concediendo). Hermética, como la anterior.
+    #[tokio::test]
+    async fn si_no_se_puede_retirar_el_perfil_la_politica_no_queda_olvidada() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/false");
+        let uid = 1000;
+        let binary = "/usr/bin/vasak-connect";
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(binary), "camera", Decision::Allowed, true);
+        service.store.save(uid, &policy).unwrap();
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        std::fs::write(&perfil, b"# perfil de excepcion de prueba\n").unwrap();
+
+        assert!(service.olvidar_programa(uid, binary).await.is_err());
+
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(
+            policy.decision(binary, "camera"),
+            Decision::Allowed,
+            "la decisión sigue en pie mientras el perfil no se pudo retirar"
+        );
+        assert!(
+            perfil.exists(),
+            "el perfil sigue en disco si no se pudo retirar"
+        );
+    }
+
+    /// Contraprueba: un programa sin ningún recurso de hardware concedido no
+    /// tiene excepción que retirar. Olvidar no toca el perfil (si lo hubiera,
+    /// no es suyo) y sólo guarda: devuelve `Ok` y la política queda olvidada.
+    #[tokio::test]
+    async fn olvidar_un_programa_sin_hardware_concedido_no_toca_el_perfil() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = 1000;
+        let binary = "/usr/bin/vasak-connect";
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(binary), "second-screen", Decision::Allowed, true);
+        service.store.save(uid, &policy).unwrap();
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        std::fs::write(&perfil, b"# perfil ajeno\n").unwrap();
+
+        service
+            .olvidar_programa(uid, binary)
+            .await
+            .expect("sin hardware concedido olvidar sólo guarda");
+
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(policy.decision(binary, "second-screen"), Decision::Unknown);
+        assert_eq!(
+            std::fs::read(&perfil).unwrap(),
+            b"# perfil ajeno\n",
+            "el perfil no se toca"
+        );
+    }
+
+    /// Entrada no confiable por D-Bus: olvidar una clave de portal (no es una
+    /// ruta absoluta) con cámara concedida. Una identidad de portal nunca tuvo
+    /// perfil de AppArmor basado en rutas, así que `olvidar_programa` la
+    /// saltea de la reconciliación: no escribe, no erra y no deja ningún
+    /// archivo; sólo se olvida la decisión.
+    #[tokio::test]
+    async fn olvidar_una_clave_de_portal_con_camara_no_escribe_perfil_ni_falla() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = 1000;
+        let clave =
+            vasak_permissions_protocol::portal_key("com.google.Chrome").expect("identidad válida");
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(&clave), "camera", Decision::Allowed, true);
+        service.store.save(uid, &policy).unwrap();
+        assert_eq!(
+            excepcion::permitidos_de(&service.store.load(uid).unwrap(), &clave),
+            vec![Resource::Camera],
+            "la clave de portal cuenta como grant de hardware, pero olvidar la saltea de la reconciliación"
+        );
+
+        service
+            .olvidar_programa(uid, &clave)
+            .await
+            .expect("una identidad de portal no tiene perfil que retirar");
+
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(policy.decision(&clave, "camera"), Decision::Unknown);
+        assert_eq!(
+            std::fs::read_dir(&service.apparmor_dir).unwrap().count(),
+            0,
+            "no queda ningún archivo de perfil"
+        );
+    }
+
+    /// Borde que halló CodeRabbit: una identidad de portal con un `app_id` largo
+    /// da un nombre de perfil mayor que `NAME_MAX` (255). Si olvidar intentara
+    /// leer ese perfil, `std::fs::read` fallaría con `ENAMETOOLONG` y el olvido
+    /// devolvería `Err`; una clave de portal no tiene perfil, así que sólo se
+    /// guarda y da `Ok`.
+    #[tokio::test]
+    async fn olvidar_una_clave_de_portal_con_app_id_largo_no_falla_por_nombre_de_archivo() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = 1000;
+        let app_id = format!("com.{}", "a".repeat(251)); // 255 bytes, el máximo válido
+        let clave = vasak_permissions_protocol::portal_key(&app_id).expect("identidad válida");
+        assert!(
+            excepcion::nombre_de(&clave).len() > 255,
+            "el nombre de perfil supera NAME_MAX"
+        );
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(&clave), "camera", Decision::Allowed, true);
+        service.store.save(uid, &policy).unwrap();
+
+        service
+            .olvidar_programa(uid, &clave)
+            .await
+            .expect("olvidar una identidad de portal larga no debe fallar con ENAMETOOLONG");
+
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(policy.decision(&clave, "camera"), Decision::Unknown);
+        assert_eq!(
+            std::fs::read_dir(&service.apparmor_dir).unwrap().count(),
+            0,
+            "no queda ningún archivo de perfil"
         );
     }
 

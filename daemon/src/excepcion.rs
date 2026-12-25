@@ -227,9 +227,14 @@ profile {nombre} "{ruta}" {{
 /// cargador del sistema —que toma `/etc/apparmor.d/vasak-*`— los cargue solos
 /// en cada arranque. Una excepción tiene que sobrevivir al reinicio: es una
 /// decisión que la persona tomó, no un estado de la sesión.
-const DIRECTORIO: &str = "/etc/apparmor.d";
+///
+/// Es `pub(crate)` para que el servicio arme su `apparmor_dir` desde esta misma
+/// fuente en producción, en vez de repetir la ruta escrita a mano.
+pub(crate) const DIRECTORIO: &str = "/etc/apparmor.d";
 
-/// Aplica lo decidido para una aplicación.
+/// Aplica lo decidido para una aplicación, escribiendo en `directorio`
+/// (`/etc/apparmor.d` en producción; un directorio de prueba cuando se ejercita
+/// la reconciliación sin root).
 ///
 /// `permitidos` es la lista completa de lo que esa aplicación tiene concedido,
 /// no un agregado: se pasa entera cada vez y el perfil se reescribe. Así el
@@ -239,20 +244,9 @@ const DIRECTORIO: &str = "/etc/apparmor.d";
 /// Sin nada permitido no queda un perfil que no permite nada: se **borra**. El
 /// perfil general vuelve a ser el que engancha, que es exactamente el estado
 /// original.
-pub fn aplicar(binary_path: &str, permitidos: &[Resource]) -> Result<(), String> {
-    aplicar_en(std::path::Path::new(DIRECTORIO), binary_path, permitidos)
-}
-
-/// El cuerpo de [`aplicar`] con el directorio como parámetro.
-///
-/// Existe sólo para poder dirigir la escritura a un directorio de prueba en
-/// lugar de [`DIRECTORIO`] —que exige root y escribiría un perfil real—, así se
-/// puede ejercitar la restauración tras un `write` fallido sin tocar
-/// `/etc/apparmor.d`. [`aplicar`] es el envoltorio que le pasa [`DIRECTORIO`];
-/// el comportamiento es idéntico, el único cambio es que el directorio es un
-/// parámetro.
 pub(crate) fn aplicar_en(
     directorio: &std::path::Path,
+    programa: &std::path::Path,
     binary_path: &str,
     permitidos: &[Resource],
 ) -> Result<(), String> {
@@ -265,7 +259,7 @@ pub(crate) fn aplicar_en(
         // Se descarga antes de borrar: al revés, el perfil quedaría cargado en
         // el kernel sin archivo que lo respalde, y seguiría permitiendo hasta
         // el próximo reinicio sin que nada lo delate.
-        descargar(&archivo)?;
+        descargar(programa, &archivo)?;
         return std::fs::remove_file(&archivo)
             .map_err(|e| format!("no se pudo borrar {}: {e}", archivo.display()));
     }
@@ -292,7 +286,7 @@ pub(crate) fn aplicar_en(
         return Err(format!("no se pudo escribir {}: {e}", archivo.display()));
     }
 
-    if let Err(error) = cargar(&archivo) {
+    if let Err(error) = cargar(programa, &archivo) {
         // El parser rechazó el perfil: el kernel sigue con el de antes, así que
         // se devuelve el archivo a como estaba —su contenido previo, o borrado si
         // no existía— para que disco y kernel no queden diciendo cosas distintas.
@@ -333,8 +327,11 @@ fn restaurar_archivo(archivo: &std::path::Path, previo: Option<&[u8]>) {
 /// ruta que una lista derivada de la política de un solo usuario no conoce, así
 /// que recomponerlo desde esa lista los perdería. Volver al texto tal cual estaba
 /// no.
-pub fn leer_perfil(binary_path: &str) -> std::io::Result<Option<Vec<u8>>> {
-    let archivo = std::path::Path::new(DIRECTORIO).join(nombre_de(binary_path));
+pub(crate) fn leer_perfil_en(
+    directorio: &std::path::Path,
+    binary_path: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let archivo = directorio.join(nombre_de(binary_path));
     match std::fs::read(&archivo) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -350,19 +347,24 @@ pub fn leer_perfil(binary_path: &str) -> std::io::Result<Option<Vec<u8>>> {
 /// pierde los grants de otros usuarios para la misma ruta: reescribe el texto tal
 /// cual estaba. Se usa para deshacer un `aplicar` que ya tuvo éxito cuando un
 /// paso posterior falla, por eso recarga —el kernel ya tiene el perfil nuevo—.
-pub fn restaurar_perfil(binary_path: &str, previo: Option<&[u8]>) -> Result<(), String> {
-    let archivo = std::path::Path::new(DIRECTORIO).join(nombre_de(binary_path));
+pub(crate) fn restaurar_perfil_en(
+    directorio: &std::path::Path,
+    programa: &std::path::Path,
+    binary_path: &str,
+    previo: Option<&[u8]>,
+) -> Result<(), String> {
+    let archivo = directorio.join(nombre_de(binary_path));
     match previo {
         Some(bytes) => {
             std::fs::write(&archivo, bytes)
                 .map_err(|e| format!("no se pudo restaurar {}: {e}", archivo.display()))?;
-            cargar(&archivo)
+            cargar(programa, &archivo)
         }
         None => {
             if !archivo.exists() {
                 return Ok(());
             }
-            descargar(&archivo)?;
+            descargar(programa, &archivo)?;
             std::fs::remove_file(&archivo)
                 .map_err(|e| format!("no se pudo borrar {}: {e}", archivo.display()))
         }
@@ -388,16 +390,24 @@ pub fn afecta_el_perfil(resource_id: &str) -> bool {
     }
 }
 
-fn cargar(archivo: &std::path::Path) -> Result<(), String> {
-    correr_parser(&["--replace"], archivo)
+fn cargar(programa: &std::path::Path, archivo: &std::path::Path) -> Result<(), String> {
+    correr_parser(programa, &["--replace"], archivo)
 }
 
-fn descargar(archivo: &std::path::Path) -> Result<(), String> {
-    correr_parser(&["--remove"], archivo)
+fn descargar(programa: &std::path::Path, archivo: &std::path::Path) -> Result<(), String> {
+    correr_parser(programa, &["--remove"], archivo)
 }
 
-fn correr_parser(argumentos: &[&str], archivo: &std::path::Path) -> Result<(), String> {
-    let salida = std::process::Command::new("apparmor_parser")
+/// Corre el binario `apparmor_parser` (`programa`). Es un parámetro, no la
+/// constante `"apparmor_parser"`, para que las pruebas puedan inyectar un
+/// stub determinista (`/bin/true`, `/bin/false`) y no dependan de que el
+/// parser del sistema exista ni de cómo se porte según el entorno.
+fn correr_parser(
+    programa: &std::path::Path,
+    argumentos: &[&str],
+    archivo: &std::path::Path,
+) -> Result<(), String> {
+    let salida = std::process::Command::new(programa)
         .args(argumentos)
         .arg(archivo)
         .output()
@@ -890,7 +900,13 @@ mod tests {
             assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limite), 0);
         }
 
-        let resultado = aplicar_en(dir.path(), binario, &[Resource::Camera]);
+        // El parser nunca se alcanza: la escritura falla antes (RLIMIT_FSIZE).
+        let resultado = aplicar_en(
+            dir.path(),
+            std::path::Path::new("/bin/false"),
+            binario,
+            &[Resource::Camera],
+        );
 
         let error = resultado.expect_err("la escritura tenía que fallar");
         assert!(error.contains("no se pudo escribir"), "otro error: {error}");
@@ -923,7 +939,10 @@ mod tests {
     #[test]
     fn leer_perfil_sin_archivo_devuelve_none() {
         let ruta = "/opt/vasak-prueba-inexistente/sin-perfil-4f9a1c";
-        assert!(matches!(leer_perfil(ruta), Ok(None)));
+        assert!(matches!(
+            leer_perfil_en(std::path::Path::new(DIRECTORIO), ruta),
+            Ok(None)
+        ));
     }
 
     /// Un error de lectura distinto de «no existe» se propaga: no se confunde con
@@ -932,7 +951,7 @@ mod tests {
     #[test]
     fn leer_perfil_propaga_un_error_distinto_de_no_encontrado() {
         let ruta = format!("/opt/{}", "a".repeat(400));
-        assert!(leer_perfil(&ruta).is_err());
+        assert!(leer_perfil_en(std::path::Path::new(DIRECTORIO), &ruta).is_err());
     }
 
     /// Restaurar «no había archivo» cuando tampoco hay archivo es un `Ok` directo,
@@ -940,6 +959,14 @@ mod tests {
     #[test]
     fn restaurar_perfil_sin_previo_y_sin_archivo_es_ok() {
         let ruta = "/opt/vasak-prueba-inexistente/sin-perfil-4f9a1c";
-        assert_eq!(restaurar_perfil(ruta, None), Ok(()));
+        assert_eq!(
+            restaurar_perfil_en(
+                std::path::Path::new(DIRECTORIO),
+                std::path::Path::new("apparmor_parser"),
+                ruta,
+                None
+            ),
+            Ok(())
+        );
     }
 }
