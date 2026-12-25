@@ -1160,7 +1160,18 @@ impl PermissionService {
         // concedidos ANTES de olvidar. Son los únicos que viven en el perfil de
         // AppArmor, así que son los que dejaron una excepción en disco. Se mira
         // antes del `forget`, que borra las decisiones.
-        let tenia_excepcion = excepcion::permitidos_de(&policy, binary_path);
+        //
+        // Una identidad del portal no es una ruta de ejecutable: nunca tuvo
+        // perfil —`set_permission` la guarda antes de tocar AppArmor por la misma
+        // razón—, así que no hay nada que reconciliar y olvidar sólo borra la
+        // decisión. Saltearla acá además evita intentar leer un perfil cuyo
+        // nombre, derivado de un `app_id` largo, podría exceder `NAME_MAX` y
+        // hacer fallar el olvido sin necesidad.
+        let tenia_excepcion = if vasak_permissions_protocol::is_portal_key(binary_path) {
+            Vec::new()
+        } else {
+            excepcion::permitidos_de(&policy, binary_path)
+        };
 
         policy.forget(binary_path);
 
@@ -3043,8 +3054,9 @@ mod tests_reask {
 
     /// Entrada no confiable por D-Bus: olvidar una clave de portal (no es una
     /// ruta absoluta) con cámara concedida. Una identidad de portal nunca tuvo
-    /// perfil en disco, así que la reconciliación aplica el conjunto vacío: no
-    /// escribe, no erra y no deja ningún archivo; sólo se olvida la decisión.
+    /// perfil de AppArmor basado en rutas, así que `olvidar_programa` la
+    /// saltea de la reconciliación: no escribe, no erra y no deja ningún
+    /// archivo; sólo se olvida la decisión.
     #[tokio::test]
     async fn olvidar_una_clave_de_portal_con_camara_no_escribe_perfil_ni_falla() {
         let dir = tempfile::tempdir().unwrap();
@@ -3059,13 +3071,48 @@ mod tests_reask {
         assert_eq!(
             excepcion::permitidos_de(&service.store.load(uid).unwrap(), &clave),
             vec![Resource::Camera],
-            "la clave de portal cuenta como grant de hardware: entra a reconciliar"
+            "la clave de portal cuenta como grant de hardware, pero olvidar la saltea de la reconciliación"
         );
 
         service
             .olvidar_programa(uid, &clave)
             .await
             .expect("una identidad de portal no tiene perfil que retirar");
+
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(policy.decision(&clave, "camera"), Decision::Unknown);
+        assert_eq!(
+            std::fs::read_dir(&service.apparmor_dir).unwrap().count(),
+            0,
+            "no queda ningún archivo de perfil"
+        );
+    }
+
+    /// Borde que halló CodeRabbit: una identidad de portal con un `app_id` largo
+    /// da un nombre de perfil mayor que `NAME_MAX` (255). Si olvidar intentara
+    /// leer ese perfil, `std::fs::read` fallaría con `ENAMETOOLONG` y el olvido
+    /// devolvería `Err`; una clave de portal no tiene perfil, así que sólo se
+    /// guarda y da `Ok`.
+    #[tokio::test]
+    async fn olvidar_una_clave_de_portal_con_app_id_largo_no_falla_por_nombre_de_archivo() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = 1000;
+        let app_id = format!("com.{}", "a".repeat(251)); // 255 bytes, el máximo válido
+        let clave = vasak_permissions_protocol::portal_key(&app_id).expect("identidad válida");
+        assert!(
+            excepcion::nombre_de(&clave).len() > 255,
+            "el nombre de perfil supera NAME_MAX"
+        );
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(&clave), "camera", Decision::Allowed, true);
+        service.store.save(uid, &policy).unwrap();
+
+        service
+            .olvidar_programa(uid, &clave)
+            .await
+            .expect("olvidar una identidad de portal larga no debe fallar con ENAMETOOLONG");
 
         let policy = service.store.load(uid).unwrap();
         assert_eq!(policy.decision(&clave, "camera"), Decision::Unknown);
