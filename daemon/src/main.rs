@@ -523,6 +523,61 @@ impl PermissionService {
         Ok(())
     }
 
+    /// Lleva un cambio de decisión al perfil de AppArmor y lo persiste.
+    /// Separado de `set_permission` para poder probar la lógica sin un bus (el
+    /// resto de `set_permission` necesita identificar al llamante y pasar por
+    /// polkit). `antes` y `ahora` son el conjunto de recursos que el perfil
+    /// representa, respectivamente antes y después de registrar la decisión.
+    async fn reconciliar_excepcion(
+        &self,
+        uid: u32,
+        binary_path: &str,
+        policy: &policy::UserPolicy,
+        antes: &[Resource],
+        ahora: &[Resource],
+    ) -> zbus::fdo::Result<()> {
+        // Un cambio que no mueve el conjunto que AppArmor representa —cualquier
+        // recurso de consentimiento: second-screen, files, web…— no toca ningún
+        // perfil. Reaplicar igual reescribiría un perfil machine-wide (keyed por
+        // ruta de ejecutable) desde la política de QUIEN llama, pisando los grants
+        // de hardware de otro usuario para la misma ruta sin cambiar sus
+        // decisiones.
+        if ahora == antes {
+            return self.store.save(uid, policy).map_err(FdoError::Failed);
+        }
+
+        // Primero el perfil, después el archivo de decisiones.
+        //
+        // El orden no es indiferente y las dos formas de fallar son distintas.
+        // Guardando primero, un fallo al aplicar dejaría una decisión escrita
+        // que el sistema no cumple: quien la tomó creería que la cámara quedó
+        // permitida —o negada— y no sería cierto.
+        //
+        // Aplicando primero, un fallo deja todo como estaba y el error llega a
+        // quien pidió el cambio, que es lo que corresponde. Y si lo que falla
+        // es el guardado, se deshace el perfil para que el kernel y el disco no
+        // queden diciendo cosas distintas.
+        if let Err(error) = excepcion::aplicar(binary_path, ahora) {
+            tracing::warn!("No se pudo aplicar el perfil de {binary_path}: {error}");
+            return Err(FdoError::Failed(format!(
+                "la decisión no se guardó porque no se pudo aplicar: {error}"
+            )));
+        }
+
+        if let Err(error) = self.store.save(uid, policy) {
+            if let Err(otro) = excepcion::aplicar(binary_path, antes) {
+                // Deshacer también falló. Se registra fuerte: el perfil quedó
+                // en un estado que el archivo de decisiones no describe.
+                tracing::error!(
+                    "No se pudo guardar la decisión de {binary_path} ni deshacer \
+                     el perfil ({otro}); el sistema quedó inconsistente"
+                );
+            }
+            return Err(FdoError::Failed(error));
+        }
+        Ok(())
+    }
+
     /// Lleva el cambio del switch de red al cortafuegos: actualiza el conjunto de
     /// red cortada (para los `exec` futuros) y resincroniza los pids vivos de ese
     /// ejecutable (los corta o los descorta según la política nueva), para que el
@@ -819,36 +874,8 @@ impl PermissionService {
         );
         let ahora = excepcion::permitidos_de(&policy, &binary_path);
 
-        // Primero el perfil, después el archivo de decisiones.
-        //
-        // El orden no es indiferente y las dos formas de fallar son distintas.
-        // Guardando primero, un fallo al aplicar dejaría una decisión escrita
-        // que el sistema no cumple: quien la tomó creería que la cámara quedó
-        // permitida —o negada— y no sería cierto.
-        //
-        // Aplicando primero, un fallo deja todo como estaba y el error llega a
-        // quien pidió el cambio, que es lo que corresponde. Y si lo que falla
-        // es el guardado, se deshace el perfil para que el kernel y el disco no
-        // queden diciendo cosas distintas.
-        if let Err(error) = excepcion::aplicar(&binary_path, &ahora) {
-            tracing::warn!("No se pudo aplicar el perfil de {binary_path}: {error}");
-            return Err(FdoError::Failed(format!(
-                "la decisión no se guardó porque no se pudo aplicar: {error}"
-            )));
-        }
-
-        if let Err(error) = self.store.save(caller.uid, &policy) {
-            if let Err(otro) = excepcion::aplicar(&binary_path, &antes) {
-                // Deshacer también falló. Se registra fuerte: el perfil quedó
-                // en un estado que el archivo de decisiones no describe.
-                tracing::error!(
-                    "No se pudo guardar la decisión de {binary_path} ni deshacer \
-                     el perfil ({otro}); el sistema quedó inconsistente"
-                );
-            }
-            return Err(FdoError::Failed(error));
-        }
-        Ok(())
+        self.reconciliar_excepcion(caller.uid, &binary_path, &policy, &antes, &ahora)
+            .await
     }
 
     /// Forgets a program entirely, so the next time it asks the user is asked
@@ -2523,5 +2550,45 @@ mod tests_reask {
         assert_eq!(service.store.load(1000).unwrap().domain_rules().len(), 1);
         assert!(service.store.load(1001).unwrap().domain_rules().is_empty());
         assert!(firewall::dominio::dominios_de(&service.dominios, 1001, binary).is_empty());
+    }
+
+    /// Una decisión de consentimiento (second-screen, files, web…) no mueve el
+    /// conjunto que AppArmor representa: no debe reaplicar ningún perfil. Con
+    /// un grant de hardware ya decidido el conjunto no está vacío, así que sin
+    /// el guard `aplicar` intentaría escribir en `/etc/apparmor.d` y fallaría
+    /// (con el conjunto vacío haría «borrar si existe» y daría Ok en falso).
+    #[tokio::test]
+    async fn una_decision_de_consentimiento_no_reaplica_el_perfil() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = 1000;
+        let binary = "/usr/bin/vasak-connect";
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(binary), "camera", Decision::Allowed, true);
+        let antes = excepcion::permitidos_de(&policy, binary);
+        assert!(!antes.is_empty(), "el grant de hardware tiene que contar");
+
+        policy.record(&app(binary), "second-screen", Decision::Denied, true);
+        let ahora = excepcion::permitidos_de(&policy, binary);
+        assert_eq!(
+            ahora, antes,
+            "second-screen no cambia el conjunto de AppArmor"
+        );
+
+        service
+            .reconciliar_excepcion(uid, binary, &policy, &antes, &ahora)
+            .await
+            .expect("sin cambio de conjunto no se toca el perfil");
+
+        assert_eq!(
+            service
+                .store
+                .load(uid)
+                .unwrap()
+                .decision(binary, "second-screen"),
+            Decision::Denied,
+            "la decisión de consentimiento queda guardada"
+        );
     }
 }
