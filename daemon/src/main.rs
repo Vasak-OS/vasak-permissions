@@ -526,25 +526,41 @@ impl PermissionService {
     /// Lleva un cambio de decisión al perfil de AppArmor y lo persiste.
     /// Separado de `set_permission` para poder probar la lógica sin un bus (el
     /// resto de `set_permission` necesita identificar al llamante y pasar por
-    /// polkit). `antes` y `ahora` son el conjunto de recursos que el perfil
-    /// representa, respectivamente antes y después de registrar la decisión.
+    /// polkit). `ahora` es el conjunto de recursos que el perfil representa
+    /// después de registrar la decisión, y `resource_id` el recurso que cambió.
     async fn reconciliar_excepcion(
         &self,
         uid: u32,
         binary_path: &str,
+        resource_id: &str,
         policy: &policy::UserPolicy,
-        antes: &[Resource],
         ahora: &[Resource],
     ) -> zbus::fdo::Result<()> {
-        // Un cambio que no mueve el conjunto que AppArmor representa —cualquier
-        // recurso de consentimiento: second-screen, files, web…— no toca ningún
-        // perfil. Reaplicar igual reescribiría un perfil machine-wide (keyed por
-        // ruta de ejecutable) desde la política de QUIEN llama, pisando los grants
-        // de hardware de otro usuario para la misma ruta sin cambiar sus
-        // decisiones.
-        if ahora == antes {
+        // Un recurso de consentimiento —second-screen, files, web…— no vive en el
+        // perfil de AppArmor: cambiar su decisión no mueve el conjunto que el
+        // perfil representa, así que no hay nada que reconciliar y sólo se guarda.
+        // Reaplicar igual reescribiría un perfil machine-wide (keyed por ruta de
+        // ejecutable) desde la política de QUIEN llama, pisando los grants de
+        // hardware de otro usuario para la misma ruta sin cambiar sus decisiones.
+        //
+        // El salteo es POR RECURSO, no por «el conjunto no se movió»: para los
+        // recursos que el perfil SÍ representa —cámara, micrófono, credenciales—
+        // se reconcilia SIEMPRE, aunque el conjunto coincida. El perfil en disco
+        // es machine-wide y pudo quedar desincronizado con la decisión (un
+        // `ForgetPermission` que no lo tocó, el grant de otro usuario), y saltear
+        // dejaría el perfil concediendo algo que la decisión ya no respalda.
+        if !excepcion::afecta_el_perfil(resource_id) {
             return self.store.save(uid, policy).map_err(FdoError::Failed);
         }
+
+        // El texto del perfil en disco antes de tocarlo, para poder volver a él si
+        // el guardado falla después de aplicar. El perfil es machine-wide y keyed
+        // por ruta SIN uid: puede tener grants de otro usuario que una lista
+        // derivada de la política de QUIEN llama no conoce, así que se vuelve al
+        // texto exacto y no a esa lista, que los borraría (#131).
+        let perfil_previo = excepcion::leer_perfil(binary_path).map_err(|e| {
+            FdoError::Failed(format!("no se pudo leer el perfil de {binary_path}: {e}"))
+        })?;
 
         // Primero el perfil, después el archivo de decisiones.
         //
@@ -565,11 +581,11 @@ impl PermissionService {
         }
 
         if let Err(error) = self.store.save(uid, policy) {
-            if let Err(otro) = excepcion::aplicar(binary_path, antes) {
+            if let Err(otro) = excepcion::restaurar_perfil(binary_path, perfil_previo.as_deref()) {
                 // Deshacer también falló. Se registra fuerte: el perfil quedó
                 // en un estado que el archivo de decisiones no describe.
                 tracing::error!(
-                    "No se pudo guardar la decisión de {binary_path} ni deshacer \
+                    "No se pudo guardar la decisión de {binary_path} ni restaurar \
                      el perfil ({otro}); el sistema quedó inconsistente"
                 );
             }
@@ -861,9 +877,6 @@ impl PermissionService {
             return self.guardar_red(caller.uid, binary_path, allowed).await;
         }
 
-        // Lo que estaba concedido antes, para poder volver atrás si el guardado
-        // falla después de haber tocado el perfil.
-        let antes = excepcion::permitidos_de(&policy, &binary_path);
         // `false`: esto es la pantalla fijando una decisión, no el programa
         // preguntando. Si ya era de los que preguntan, `record` lo conserva.
         policy.record(
@@ -874,7 +887,7 @@ impl PermissionService {
         );
         let ahora = excepcion::permitidos_de(&policy, &binary_path);
 
-        self.reconciliar_excepcion(caller.uid, &binary_path, &policy, &antes, &ahora)
+        self.reconciliar_excepcion(caller.uid, &binary_path, &resource_id, &policy, &ahora)
             .await
     }
 
@@ -2577,7 +2590,7 @@ mod tests_reask {
         );
 
         service
-            .reconciliar_excepcion(uid, binary, &policy, &antes, &ahora)
+            .reconciliar_excepcion(uid, binary, "second-screen", &policy, &ahora)
             .await
             .expect("sin cambio de conjunto no se toca el perfil");
 
@@ -2589,6 +2602,45 @@ mod tests_reask {
                 .decision(binary, "second-screen"),
             Decision::Denied,
             "la decisión de consentimiento queda guardada"
+        );
+    }
+
+    /// El salteo es por recurso, no por «el conjunto no cambió»: un recurso de
+    /// hardware (cámara) vive en el perfil de AppArmor, que es machine-wide y
+    /// pudo quedar desincronizado con la decisión. Aunque `ahora == antes`,
+    /// hay que reconciliar. Sin root ni `apparmor_parser`, `aplicar` falla: que
+    /// la llamada devuelva error prueba que NO se quedó en «sólo guardar».
+    /// Con el guard viejo (`if ahora == antes { save; return Ok }`) daba Ok.
+    #[tokio::test]
+    async fn un_recurso_de_hardware_reconcilia_el_perfil_aunque_el_conjunto_no_cambie() {
+        use std::os::unix::fs::MetadataExt;
+        let uid_actual = std::fs::metadata("/proc/self").map(|m| m.uid());
+        if uid_actual.unwrap_or(1) == 0 {
+            // Como root escribiría un perfil real en /etc/apparmor.d.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = 1000;
+        let binary = "/usr/bin/vasak-connect";
+
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(binary), "camera", Decision::Allowed, true);
+        let antes = excepcion::permitidos_de(&policy, binary);
+        assert_eq!(antes, vec![Resource::Camera]);
+
+        policy.record(&app(binary), "camera", Decision::Allowed, true);
+        let ahora = excepcion::permitidos_de(&policy, binary);
+        assert_eq!(ahora, antes, "el conjunto no cambió");
+
+        let resultado = service
+            .reconciliar_excepcion(uid, binary, "camera", &policy, &ahora)
+            .await;
+
+        let error = resultado.expect_err("tenía que intentar aplicar el perfil, no sólo guardar");
+        assert!(
+            error.to_string().contains("no se pudo aplicar"),
+            "falló por otra razón: {error}"
         );
     }
 }
