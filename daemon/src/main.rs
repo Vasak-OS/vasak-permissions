@@ -53,6 +53,12 @@ struct PermissionService {
     /// exigir root. Todas las operaciones sobre el perfil pasan por acá, así que
     /// aplicar y deshacer miran siempre el mismo lugar.
     apparmor_dir: std::path::PathBuf,
+    /// El binario que carga y descarga perfiles: `apparmor_parser` en
+    /// producción. Inyectable junto con `apparmor_dir` para que las pruebas
+    /// usen un stub determinista (`/bin/true`, `/bin/false`) en vez de depender
+    /// del `apparmor_parser` del sistema, que puede no estar o portarse distinto
+    /// según el entorno. No cambia el comportamiento de producción.
+    apparmor_parser: std::path::PathBuf,
     agents: SharedAgents,
     /// Serialises the read-modify-write of a policy file. Two programs asking
     /// at the same moment would otherwise each load the file, record their own
@@ -792,7 +798,12 @@ impl PermissionService {
         // quien pidió el cambio, que es lo que corresponde. Y si lo que falla
         // es el guardado, se deshace el perfil para que el kernel y el disco no
         // queden diciendo cosas distintas.
-        if let Err(error) = excepcion::aplicar_en(&self.apparmor_dir, binary_path, ahora) {
+        if let Err(error) = excepcion::aplicar_en(
+            &self.apparmor_dir,
+            &self.apparmor_parser,
+            binary_path,
+            ahora,
+        ) {
             tracing::warn!("No se pudo aplicar el perfil de {binary_path}: {error}");
             return Err(FdoError::Failed(format!(
                 "la decisión no se guardó porque no se pudo aplicar: {error}"
@@ -802,6 +813,7 @@ impl PermissionService {
         if let Err(error) = self.store.save(uid, policy) {
             if let Err(otro) = excepcion::restaurar_perfil_en(
                 &self.apparmor_dir,
+                &self.apparmor_parser,
                 binary_path,
                 perfil_previo.as_deref(),
             ) {
@@ -1783,6 +1795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = PermissionService {
         store,
         apparmor_dir: std::path::PathBuf::from(excepcion::DIRECTORIO),
+        apparmor_parser: std::path::PathBuf::from("apparmor_parser"),
         agents: Arc::clone(&agents),
         write_lock,
         throttle: Arc::new(Mutex::new(PromptThrottle::default())),
@@ -2112,6 +2125,7 @@ mod tests_interfaz {
             // Una ruta que no existe y nunca se escribe: estos tests no ejercen
             // la reconciliación con un perfil real, igual que `log`.
             apparmor_dir: std::path::PathBuf::from("/nonexistent/apparmor.d"),
+            apparmor_parser: std::path::PathBuf::from("apparmor_parser"),
             agents: Arc::new(Mutex::new(AgentRegistry::default())),
             write_lock: Arc::new(Mutex::new(())),
             throttle: Arc::new(Mutex::new(PromptThrottle::default())),
@@ -2374,6 +2388,9 @@ mod tests_reask {
         PermissionService {
             store: PolicyStore::at(dir.path().to_path_buf()),
             apparmor_dir,
+            // El parser real por omisión (las pruebas que ejercen la
+            // reconciliación lo pisan con un stub determinista).
+            apparmor_parser: std::path::PathBuf::from("apparmor_parser"),
             agents: Arc::new(Mutex::new(AgentRegistry::default())),
             write_lock: Arc::new(Mutex::new(())),
             throttle: Arc::new(Mutex::new(PromptThrottle::default())),
@@ -2930,30 +2947,17 @@ mod tests_reask {
         );
     }
 
-    /// Falla fuerte si la prueba corre como root: ahí `apparmor_parser --remove`
-    /// podría tener éxito y la prueba no distinguiría olvidar-con-reconciliación
-    /// de olvidar-sólo-guardando.
-    fn exigir_sin_root() {
-        use std::os::unix::fs::MetadataExt;
-        let uid_actual = std::fs::metadata("/proc/self").map(|m| m.uid());
-        assert_ne!(
-            uid_actual.expect("no se pudo leer el uid propio"),
-            0,
-            "esta prueba exige correr SIN root: bajo root `apparmor_parser` \
-             podría tener éxito y el resultado no demuestra nada"
-        );
-    }
-
-    /// #132: olvidar un programa con cámara concedida tiene que intentar retirar
-    /// su perfil de excepción de AppArmor, no sólo borrar la decisión. Sin root
-    /// `apparmor_parser --remove` falla: que el olvido devuelva error prueba que
-    /// pasó por la reconciliación. Con el código viejo (`forget` + `save`) daba
-    /// `Ok` y el perfil seguía concediendo a nivel kernel.
+    /// #132: olvidar un programa con cámara concedida tiene que retirar su
+    /// perfil de excepción de AppArmor, no sólo borrar la decisión. Hermética:
+    /// el parser es un stub (`/bin/true`, descarga con éxito), así que no depende
+    /// del `apparmor_parser` del sistema ni de correr con o sin root. Con el
+    /// código viejo (`forget` + `save`) el perfil seguía en disco concediendo a
+    /// nivel kernel.
     #[tokio::test]
-    async fn olvidar_un_programa_con_camara_concedida_intenta_retirar_su_perfil() {
-        exigir_sin_root();
+    async fn olvidar_un_programa_con_camara_concedida_retira_su_perfil() {
         let dir = tempfile::tempdir().unwrap();
-        let service = servicio_con_almacen(&dir);
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/true");
         let uid = 1000;
         let binary = "/usr/bin/vasak-connect";
 
@@ -2963,22 +2967,27 @@ mod tests_reask {
         let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
         std::fs::write(&perfil, b"# perfil de excepcion de prueba\n").unwrap();
 
-        let resultado = service.olvidar_programa(uid, binary).await;
+        service
+            .olvidar_programa(uid, binary)
+            .await
+            .expect("con el parser descargando bien, olvidar tiene que salir bien");
 
-        let error = resultado.expect_err("olvidar tenía que intentar retirar el perfil");
         assert!(
-            error.to_string().contains("no se pudo aplicar"),
-            "falló por otra razón: {error}"
+            !perfil.exists(),
+            "el perfil de excepción tenía que retirarse"
         );
+        let policy = service.store.load(uid).unwrap();
+        assert_eq!(policy.decision(binary, "camera"), Decision::Unknown);
     }
 
-    /// Si retirar el perfil falla, el olvido no se da por hecho: la política no
-    /// queda a medias (decisión borrada con el perfil aún concediendo).
+    /// Si retirar el perfil falla (parser stub `/bin/false`), el olvido no se da
+    /// por hecho: la política no queda a medias (decisión borrada con el perfil
+    /// aún concediendo). Hermética, como la anterior.
     #[tokio::test]
     async fn si_no_se_puede_retirar_el_perfil_la_politica_no_queda_olvidada() {
-        exigir_sin_root();
         let dir = tempfile::tempdir().unwrap();
-        let service = servicio_con_almacen(&dir);
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/false");
         let uid = 1000;
         let binary = "/usr/bin/vasak-connect";
 
@@ -2995,6 +3004,10 @@ mod tests_reask {
             policy.decision(binary, "camera"),
             Decision::Allowed,
             "la decisión sigue en pie mientras el perfil no se pudo retirar"
+        );
+        assert!(
+            perfil.exists(),
+            "el perfil sigue en disco si no se pudo retirar"
         );
     }
 

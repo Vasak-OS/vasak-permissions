@@ -246,6 +246,7 @@ pub(crate) const DIRECTORIO: &str = "/etc/apparmor.d";
 /// original.
 pub(crate) fn aplicar_en(
     directorio: &std::path::Path,
+    programa: &std::path::Path,
     binary_path: &str,
     permitidos: &[Resource],
 ) -> Result<(), String> {
@@ -258,7 +259,7 @@ pub(crate) fn aplicar_en(
         // Se descarga antes de borrar: al revés, el perfil quedaría cargado en
         // el kernel sin archivo que lo respalde, y seguiría permitiendo hasta
         // el próximo reinicio sin que nada lo delate.
-        descargar(&archivo)?;
+        descargar(programa, &archivo)?;
         return std::fs::remove_file(&archivo)
             .map_err(|e| format!("no se pudo borrar {}: {e}", archivo.display()));
     }
@@ -285,7 +286,7 @@ pub(crate) fn aplicar_en(
         return Err(format!("no se pudo escribir {}: {e}", archivo.display()));
     }
 
-    if let Err(error) = cargar(&archivo) {
+    if let Err(error) = cargar(programa, &archivo) {
         // El parser rechazó el perfil: el kernel sigue con el de antes, así que
         // se devuelve el archivo a como estaba —su contenido previo, o borrado si
         // no existía— para que disco y kernel no queden diciendo cosas distintas.
@@ -348,6 +349,7 @@ pub(crate) fn leer_perfil_en(
 /// paso posterior falla, por eso recarga —el kernel ya tiene el perfil nuevo—.
 pub(crate) fn restaurar_perfil_en(
     directorio: &std::path::Path,
+    programa: &std::path::Path,
     binary_path: &str,
     previo: Option<&[u8]>,
 ) -> Result<(), String> {
@@ -356,13 +358,13 @@ pub(crate) fn restaurar_perfil_en(
         Some(bytes) => {
             std::fs::write(&archivo, bytes)
                 .map_err(|e| format!("no se pudo restaurar {}: {e}", archivo.display()))?;
-            cargar(&archivo)
+            cargar(programa, &archivo)
         }
         None => {
             if !archivo.exists() {
                 return Ok(());
             }
-            descargar(&archivo)?;
+            descargar(programa, &archivo)?;
             std::fs::remove_file(&archivo)
                 .map_err(|e| format!("no se pudo borrar {}: {e}", archivo.display()))
         }
@@ -388,16 +390,24 @@ pub fn afecta_el_perfil(resource_id: &str) -> bool {
     }
 }
 
-fn cargar(archivo: &std::path::Path) -> Result<(), String> {
-    correr_parser(&["--replace"], archivo)
+fn cargar(programa: &std::path::Path, archivo: &std::path::Path) -> Result<(), String> {
+    correr_parser(programa, &["--replace"], archivo)
 }
 
-fn descargar(archivo: &std::path::Path) -> Result<(), String> {
-    correr_parser(&["--remove"], archivo)
+fn descargar(programa: &std::path::Path, archivo: &std::path::Path) -> Result<(), String> {
+    correr_parser(programa, &["--remove"], archivo)
 }
 
-fn correr_parser(argumentos: &[&str], archivo: &std::path::Path) -> Result<(), String> {
-    let salida = std::process::Command::new("apparmor_parser")
+/// Corre el binario `apparmor_parser` (`programa`). Es un parámetro, no la
+/// constante `"apparmor_parser"`, para que las pruebas puedan inyectar un
+/// stub determinista (`/bin/true`, `/bin/false`) y no dependan de que el
+/// parser del sistema exista ni de cómo se porte según el entorno.
+fn correr_parser(
+    programa: &std::path::Path,
+    argumentos: &[&str],
+    archivo: &std::path::Path,
+) -> Result<(), String> {
+    let salida = std::process::Command::new(programa)
         .args(argumentos)
         .arg(archivo)
         .output()
@@ -890,7 +900,13 @@ mod tests {
             assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limite), 0);
         }
 
-        let resultado = aplicar_en(dir.path(), binario, &[Resource::Camera]);
+        // El parser nunca se alcanza: la escritura falla antes (RLIMIT_FSIZE).
+        let resultado = aplicar_en(
+            dir.path(),
+            std::path::Path::new("/bin/false"),
+            binario,
+            &[Resource::Camera],
+        );
 
         let error = resultado.expect_err("la escritura tenía que fallar");
         assert!(error.contains("no se pudo escribir"), "otro error: {error}");
@@ -944,7 +960,12 @@ mod tests {
     fn restaurar_perfil_sin_previo_y_sin_archivo_es_ok() {
         let ruta = "/opt/vasak-prueba-inexistente/sin-perfil-4f9a1c";
         assert_eq!(
-            restaurar_perfil_en(std::path::Path::new(DIRECTORIO), ruta, None),
+            restaurar_perfil_en(
+                std::path::Path::new(DIRECTORIO),
+                std::path::Path::new("apparmor_parser"),
+                ruta,
+                None
+            ),
             Ok(())
         );
     }
