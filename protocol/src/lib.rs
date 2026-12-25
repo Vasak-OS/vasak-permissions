@@ -530,6 +530,27 @@ pub enum Resource {
     Location,
     /// Reading the keyboard globally: keyloggers and global shortcuts alike.
     InputCapture,
+    /// Inyectar teclado y puntero en la sesión: mover el puntero, hacer clic,
+    /// scrollear y escribir, como si lo hiciera la propia persona.
+    ///
+    /// Es el reverso de [`Resource::InputCapture`] —ésa **lee** el teclado,
+    /// ésta lo **escribe**— y no se confunden ni en el id (`input` contra
+    /// `input-capture`) ni en el diálogo.
+    ///
+    /// Lo pide `vasak-connect` para el KVM (teléfono→PC, vasak-connect#27):
+    /// cuando el teléfono pareado manda un evento de entrada, el daemon
+    /// **consulta** este permiso antes de inyectarlo y respeta la respuesta,
+    /// igual que ya hace con la cámara del teléfono. Es un binario del sistema
+    /// sin perfil que lo limite, así que `is_enforceable` es falso: el corte
+    /// duro lo pone el filtro de globales de Wayfire, que sólo le entrega los
+    /// protocolos de entrada virtual a `vasak-connect` (la otra puerta de la
+    /// decisión 4). Este permiso es la **decisión global** de la persona —el
+    /// teléfono puede o no controlar el teclado y el mouse—, revocable desde
+    /// Privacidad y seguridad; el corte fino **por dispositivo** no vive acá,
+    /// lo lleva `vasak-connect` con el estado de pareo de cada teléfono. Como
+    /// la cámara, negarlo cambia algo (`decision_has_effect`): el daemon lo
+    /// consulta, así que el interruptor se mueve y se guarda.
+    Input,
     /// El egreso de red por `connect()` de una aplicación.
     ///
     /// A diferencia del resto, no es una capacidad que la aplicación **pida**:
@@ -711,6 +732,10 @@ impl Resource {
                 | Resource::Files
                 | Resource::Web
                 | Resource::SecondScreen
+                // `input` lo consulta `vasak-connect` antes de inyectar entrada
+                // del teléfono pareado, así que negarlo corta esa inyección y
+                // permitirlo la abre: la decisión tiene efecto, como la cámara.
+                | Resource::Input
         )
     }
 
@@ -750,6 +775,7 @@ impl Resource {
             Resource::SecondScreen => "second-screen".into(),
             Resource::Location => "location".into(),
             Resource::InputCapture => "input-capture".into(),
+            Resource::Input => "input".into(),
             Resource::Credentials => "credentials".into(),
             Resource::Network => "network".into(),
             Resource::Files => "files".into(),
@@ -774,6 +800,7 @@ impl Resource {
             "second-screen" => Some(Resource::SecondScreen),
             "location" => Some(Resource::Location),
             "input-capture" => Some(Resource::InputCapture),
+            "input" => Some(Resource::Input),
             "credentials" => Some(Resource::Credentials),
             "network" => Some(Resource::Network),
             "files" => Some(Resource::Files),
@@ -1255,6 +1282,7 @@ mod tests {
             Resource::SecondScreen,
             Resource::Location,
             Resource::InputCapture,
+            Resource::Input,
             Resource::Network,
             Resource::Files,
             Resource::Web,
@@ -1277,6 +1305,21 @@ mod tests {
                 "id {id} did not round-trip"
             );
         }
+    }
+
+    /// `input` inyecta teclado y puntero (KVM del teléfono); `input-capture` lo
+    /// lee. Son recursos distintos y sus ids no se pueden pisar ni confundir por
+    /// prefijo: si `from_id` los mezclara, negar uno cortaría el otro.
+    #[test]
+    fn input_no_se_confunde_con_input_capture() {
+        assert_eq!(Resource::from_id("input"), Some(Resource::Input));
+        assert_eq!(Resource::Input.as_id(), "input");
+        assert_eq!(
+            Resource::from_id("input-capture"),
+            Some(Resource::InputCapture)
+        );
+        assert_ne!(Resource::Input.as_id(), Resource::InputCapture.as_id());
+        assert_ne!(Resource::Input, Resource::InputCapture);
     }
 
     #[test]
@@ -1467,6 +1510,24 @@ mod enforcement_tests {
         assert!(Resource::Camera.decision_has_effect());
         assert!(Resource::Microphone.decision_has_effect());
         assert!(Resource::Account(AccountResource::Email).decision_has_effect());
+    }
+
+    /// El KVM consulta `input` antes de inyectar: decidirlo corta o abre la
+    /// inyección, así que el interruptor tiene que poder moverse. Sin esto,
+    /// `check_resource` lo rechaza con NotSupported y la decisión no se guarda.
+    #[test]
+    fn decidir_input_tiene_efecto_pero_no_es_aplicable_por_perfil() {
+        assert!(Resource::Input.decision_has_effect());
+        assert!(Resource::Input.decision_has_effect_for("/usr/bin/vasak-connect"));
+        // Binario del sistema sin perfil que lo limite: el corte duro lo pone
+        // el filtro de globales de Wayfire, no un perfil.
+        assert!(!Resource::Input.is_enforceable());
+    }
+
+    /// `vasak-connect` no tiene alcance declarado: puede pedir `input`.
+    #[test]
+    fn vasak_connect_puede_pedir_input() {
+        assert!(may_request("/usr/bin/vasak-connect", "input"));
     }
 
     /// Y lo que sigue sin control no: guardar una decisión que no cambia nada
