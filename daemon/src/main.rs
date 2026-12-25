@@ -763,9 +763,9 @@ impl PermissionService {
         // Un recurso de consentimiento —second-screen, files, web…— no vive en el
         // perfil de AppArmor: cambiar su decisión no mueve el conjunto que el
         // perfil representa, así que no hay nada que reconciliar y sólo se guarda.
-        // Reaplicar igual reescribiría un perfil machine-wide (keyed por ruta de
-        // ejecutable) desde la política de QUIEN llama, pisando los grants de
-        // hardware de otro usuario para la misma ruta sin cambiar sus decisiones.
+        // Reaplicar igual reescribiría —y recargaría— el perfil machine-wide de la
+        // ruta sin que nada de lo que él representa haya cambiado: trabajo de más y
+        // una recarga del parser sin motivo.
         //
         // El salteo es POR RECURSO, no por «el conjunto no se movió»: para los
         // recursos que el perfil SÍ representa —cámara, micrófono, credenciales—
@@ -777,11 +777,23 @@ impl PermissionService {
             return self.store.save(uid, policy).map_err(FdoError::Failed);
         }
 
+        // El perfil es machine-wide y engancha por ruta, sin dimensión por uid:
+        // un solo archivo representa a TODOS los usuarios que corren esa ruta.
+        // Recomputarlo sólo desde la política de quien llama pisaría los grants de
+        // hardware de otro usuario para la misma ruta (#131). Por eso el conjunto
+        // que se aplica es la UNIÓN de lo concedido por todos los uid: la
+        // contribución de quien llama es `ahora` —su política ya actualizada, que
+        // puede no estar guardada aún—, más lo que cada otro uid tiene en disco.
+        //
+        // Olvidar entra por acá con `ahora` vacío: si algún otro uid todavía
+        // concede el recurso, la unión lo conserva y el perfil sigue en pie; si no,
+        // la unión queda vacía y `aplicar_en` borra el perfil, como antes (#132).
+        let ahora = self.permitidos_union(uid, binary_path, ahora);
+
         // El texto del perfil en disco antes de tocarlo, para poder volver a él si
-        // el guardado falla después de aplicar. El perfil es machine-wide y keyed
-        // por ruta SIN uid: puede tener grants de otro usuario que una lista
-        // derivada de la política de QUIEN llama no conoce, así que se vuelve al
-        // texto exacto y no a esa lista, que los borraría (#131).
+        // el guardado falla después de aplicar. Se vuelve al texto EXACTO y no a
+        // una lista de recursos recomputada: así un deshacer no depende de volver a
+        // calcular la misma unión y no puede perder matices del archivo previo.
         let perfil_previo =
             excepcion::leer_perfil_en(&self.apparmor_dir, binary_path).map_err(|e| {
                 FdoError::Failed(format!("no se pudo leer el perfil de {binary_path}: {e}"))
@@ -802,7 +814,7 @@ impl PermissionService {
             &self.apparmor_dir,
             &self.apparmor_parser,
             binary_path,
-            ahora,
+            &ahora,
         ) {
             tracing::warn!("No se pudo aplicar el perfil de {binary_path}: {error}");
             return Err(FdoError::Failed(format!(
@@ -830,6 +842,49 @@ impl PermissionService {
             return Err(FdoError::Failed(error_tras_save_fallido(&error, false)));
         }
         Ok(())
+    }
+
+    /// Los recursos de hardware que el perfil machine-wide de `binary_path` tiene
+    /// que conceder: la **unión** de lo concedido por TODOS los uid con política
+    /// para esa ruta.
+    ///
+    /// El perfil de AppArmor engancha por ruta y no distingue uid, así que un solo
+    /// archivo representa a todos los usuarios que corren esa ruta. Recomputarlo
+    /// desde la política de un solo usuario pisaría los grants de los demás (#131);
+    /// la unión los preserva.
+    ///
+    /// `base` es la contribución de quien llama —su conjunto ya calculado, que
+    /// puede no estar guardado aún—, por eso no se relee su `<uid>.json` (todavía
+    /// con el valor viejo). Para el resto se lee el archivo de cada uid; uno
+    /// ilegible o dañado se saltea, como en el arranque del cortafuegos: un usuario
+    /// que falte queda sin su excepción, no con una equivocada.
+    ///
+    /// Es la unión «el más permisivo gana»: una vez que AppArmor engancha por ruta,
+    /// no hay forma de que el kernel aplique un perfil distinto según quién corra el
+    /// ejecutable. La decisión real por-uid la sigue tomando la política del daemon
+    /// al momento del pedido; esto es sólo el backstop de los AppImage. La
+    /// limitación está en `THREAT-MODEL.md`.
+    fn permitidos_union(
+        &self,
+        caller_uid: u32,
+        binary_path: &str,
+        base: &[Resource],
+    ) -> Vec<Resource> {
+        let mut union: Vec<Resource> = base.to_vec();
+        for uid in self.store.uids_con_politica() {
+            if uid == caller_uid {
+                continue;
+            }
+            let Ok(policy) = self.store.load(uid) else {
+                continue;
+            };
+            for recurso in excepcion::permitidos_de(&policy, binary_path) {
+                if !union.contains(&recurso) {
+                    union.push(recurso);
+                }
+            }
+        }
+        union
     }
 
     /// Lleva el cambio del switch de red al cortafuegos: actualiza el conjunto de

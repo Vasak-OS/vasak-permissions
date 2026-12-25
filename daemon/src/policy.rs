@@ -397,6 +397,38 @@ impl PolicyStore {
         reglas
     }
 
+    /// Los uid que tienen un archivo de política (`<uid>.json`) en el directorio.
+    ///
+    /// Se usa para recomputar el perfil de AppArmor de una ruta como la **unión**
+    /// de lo concedido por todos los uid (#131): el perfil engancha por ruta y no
+    /// distingue uid, así que un solo archivo representa a todos y recomputarlo
+    /// desde uno solo pisaría los grants de los demás.
+    ///
+    /// Un archivo cuyo nombre no es un uid —los ajustes globales, los logs del
+    /// cortafuegos que viven en este mismo directorio— se saltea. Un directorio
+    /// ilegible devuelve la lista vacía, como las demás enumeraciones de acá.
+    pub fn uids_con_politica(&self) -> Vec<u32> {
+        let Ok(entradas) = std::fs::read_dir(&self.directory) else {
+            return Vec::new();
+        };
+        entradas
+            .flatten()
+            .filter(|entrada| {
+                entrada
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .filter_map(|entrada| {
+                entrada
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+            .collect()
+    }
+
     pub fn save(&self, uid: u32, policy: &UserPolicy) -> Result<(), String> {
         std::fs::create_dir_all(&self.directory)
             .map_err(|e| format!("no se pudo crear {}: {e}", self.directory.display()))?;
