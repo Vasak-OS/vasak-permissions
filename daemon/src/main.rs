@@ -788,7 +788,13 @@ impl PermissionService {
         // Olvidar entra por acá con `ahora` vacío: si algún otro uid todavía
         // concede el recurso, la unión lo conserva y el perfil sigue en pie; si no,
         // la unión queda vacía y `aplicar_en` borra el perfil, como antes (#132).
-        let ahora = self.permitidos_union(uid, binary_path, ahora);
+        //
+        // Se calcula ANTES de leer o tocar el perfil: si no se pueden enumerar los
+        // uid, la reconciliación aborta acá y el perfil queda intacto, en vez de
+        // aplicar una unión incompleta.
+        let ahora = self
+            .permitidos_union(uid, binary_path, ahora)
+            .map_err(FdoError::Failed)?;
 
         // El texto del perfil en disco antes de tocarlo, para poder volver a él si
         // el guardado falla después de aplicar. Se vuelve al texto EXACTO y no a
@@ -863,20 +869,39 @@ impl PermissionService {
     /// no hay forma de que el kernel aplique un perfil distinto según quién corra el
     /// ejecutable. La decisión real por-uid la sigue tomando la política del daemon
     /// al momento del pedido; esto es sólo el backstop de los AppImage. La
-    /// limitación está en `THREAT-MODEL.md`.
+    /// limitación residual está documentada en el `THREAT-MODEL.md` del repo
+    /// `Vasak-OS/.github` (sección del perfil de excepción por máquina) y anclada
+    /// en el issue #131.
     fn permitidos_union(
         &self,
         caller_uid: u32,
         binary_path: &str,
         base: &[Resource],
-    ) -> Vec<Resource> {
+    ) -> Result<Vec<Resource>, String> {
         let mut union: Vec<Resource> = base.to_vec();
-        for uid in self.store.uids_con_politica() {
+        // Si no se pueden enumerar los uid, se aborta en vez de seguir con una
+        // lista a medias: una enumeración incompleta tomada por completa
+        // recomputaría el perfil desde menos uid de los que hay y volvería a pisar
+        // los grants de otro —el defecto de #131—. Mejor que la reconciliación
+        // falle y el perfil quede como estaba.
+        for uid in self.store.uids_con_politica()? {
             if uid == caller_uid {
                 continue;
             }
-            let Ok(policy) = self.store.load(uid) else {
-                continue;
+            // Un `<uid>.json` ilegible o dañado SÍ se saltea (no aborta): a
+            // diferencia de no poder enumerar, acá se sabe qué uid falta y
+            // saltearlo sólo encoge la unión —el perfil queda más restrictivo para
+            // esa ruta, nunca concede de más—. Se registra cuál se omitió, que si
+            // no el grant de ese usuario desaparece del perfil sin rastro.
+            let policy = match self.store.load(uid) {
+                Ok(policy) => policy,
+                Err(e) => {
+                    tracing::warn!(
+                        "No se pudo leer la política de uid {uid} al unir el perfil \
+                         de {binary_path}; se omite su contribución: {e}"
+                    );
+                    continue;
+                }
             };
             for recurso in excepcion::permitidos_de(&policy, binary_path) {
                 if !union.contains(&recurso) {
@@ -884,7 +909,7 @@ impl PermissionService {
                 }
             }
         }
-        union
+        Ok(union)
     }
 
     /// Lleva el cambio del switch de red al cortafuegos: actualiza el conjunto de

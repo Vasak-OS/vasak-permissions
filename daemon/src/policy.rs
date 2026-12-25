@@ -405,28 +405,50 @@ impl PolicyStore {
     /// desde uno solo pisaría los grants de los demás.
     ///
     /// Un archivo cuyo nombre no es un uid —los ajustes globales, los logs del
-    /// cortafuegos que viven en este mismo directorio— se saltea. Un directorio
-    /// ilegible devuelve la lista vacía, como las demás enumeraciones de acá.
-    pub fn uids_con_politica(&self) -> Vec<u32> {
-        let Ok(entradas) = std::fs::read_dir(&self.directory) else {
-            return Vec::new();
+    /// cortafuegos que viven en este mismo directorio— se saltea.
+    ///
+    /// **El error se propaga.** Un directorio que todavía no existe —un sistema
+    /// recién instalado, sin ninguna política— es la lista vacía, no un error. Pero
+    /// un fallo real al enumerar (permisos, E/S, una entrada ilegible) se devuelve
+    /// como `Err` en lugar de tragarse como «no hay uid»: para la unión del perfil,
+    /// una enumeración incompleta tomada por completa recomputaría desde menos uid
+    /// de los que hay y volvería a pisar grants ajenos —justo el defecto de #131—,
+    /// así que quien reconcilia tiene que abortar y dejar el perfil como estaba, no
+    /// aplicar una unión a medias.
+    pub fn uids_con_politica(&self) -> Result<Vec<u32>, String> {
+        let entradas = match std::fs::read_dir(&self.directory) {
+            Ok(entradas) => entradas,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "no se pudo enumerar {}: {e}",
+                    self.directory.display()
+                ))
+            }
         };
-        entradas
-            .flatten()
-            .filter(|entrada| {
-                entrada
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            })
-            .filter_map(|entrada| {
-                entrada
-                    .path()
+        let mut uids = Vec::new();
+        for entrada in entradas {
+            let entrada = entrada.map_err(|e| {
+                format!(
+                    "no se pudo leer una entrada de {}: {e}",
+                    self.directory.display()
+                )
+            })?;
+            let ruta = entrada.path();
+            if ruta
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                if let Some(uid) = ruta
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .and_then(|s| s.parse::<u32>().ok())
-            })
-            .collect()
+                {
+                    uids.push(uid);
+                }
+            }
+        }
+        Ok(uids)
     }
 
     pub fn save(&self, uid: u32, policy: &UserPolicy) -> Result<(), String> {
@@ -1154,17 +1176,21 @@ mod tests {
             std::fs::write(dir.path().join(nombre), "{}").expect("write");
         }
         let store = PolicyStore::at(dir.path().to_path_buf());
-        let mut uids = store.uids_con_politica();
+        let mut uids = store.uids_con_politica().expect("enumerar");
         uids.sort_unstable();
         assert_eq!(uids, vec![0, 1000]);
     }
 
-    /// Un directorio que no existe se enumera como vacío, sin romper.
+    /// Un directorio que todavía no existe —un sistema recién instalado— se enumera
+    /// como vacío, sin romper: `NotFound` es «no hay política», no un error.
     #[test]
     fn uids_con_politica_de_un_directorio_inexistente_es_vacio() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = PolicyStore::at(dir.path().join("no-existe"));
-        assert!(store.uids_con_politica().is_empty());
+        assert!(store
+            .uids_con_politica()
+            .expect("vacío, no error")
+            .is_empty());
     }
 
     /// Un archivo de ajustes dañado no se trata como «prendido»: ante la duda, el
