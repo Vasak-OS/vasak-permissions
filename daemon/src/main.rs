@@ -1115,19 +1115,24 @@ impl PermissionService {
     ) -> zbus::fdo::Result<()> {
         let caller = caller_of(connection, &header).await?;
         polkit::authorize(connection, &caller).await?;
+        self.olvidar_programa(caller.uid, &binary_path).await
+    }
 
+    /// Olvida **todas** las decisiones de un programa y sube la generación de
+    /// todos sus recursos (#133), bajo el `write_lock`. Separado de
+    /// `forget_permission` para poder probar la lógica sin un bus —el resto del
+    /// método identifica al llamante y pasa por polkit—, igual que
+    /// `reask`/`request_again` y `guardar_red`/`set_permission`.
+    async fn olvidar_programa(&self, uid: u32, binary_path: &str) -> zbus::fdo::Result<()> {
         let _guard = self.write_lock.lock().await;
         // Olvidar el programa entero también es un reset (#133): sube la
         // generación de todos sus recursos, para que un diálogo abierto de
         // cualquiera de ellos descarte su respuesta en vez de volver a escribirla
         // sobre el `Unknown` que este olvido deja.
-        self.bump_generaciones_de(caller.uid, &binary_path);
-        let mut policy = self.store.load(caller.uid).map_err(FdoError::Failed)?;
-        policy.forget(&binary_path);
-
-        self.store
-            .save(caller.uid, &policy)
-            .map_err(FdoError::Failed)
+        self.bump_generaciones_de(uid, binary_path);
+        let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
+        policy.forget(binary_path);
+        self.store.save(uid, &policy).map_err(FdoError::Failed)
     }
 
     /// Deja que una aplicación vuelva a pedir **su propio** permiso sobre un
@@ -3063,11 +3068,10 @@ mod tests_reask {
                         .unwrap();
                 }
                 ResetConcurrente::OlvidarPrograma => {
-                    let _guard = self.servicio.write_lock.lock().await;
-                    self.servicio.bump_generaciones_de(self.uid, &self.binary);
-                    let mut policy = self.servicio.store.load(self.uid).unwrap();
-                    policy.forget(&self.binary);
-                    self.servicio.store.save(self.uid, &policy).unwrap();
+                    self.servicio
+                        .olvidar_programa(self.uid, &self.binary)
+                        .await
+                        .unwrap();
                 }
             }
             let entrega = self.retener_lock.lock().unwrap().take();
