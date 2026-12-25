@@ -397,6 +397,60 @@ impl PolicyStore {
         reglas
     }
 
+    /// Los uid que tienen un archivo de política (`<uid>.json`) en el directorio.
+    ///
+    /// Se usa para recomputar el perfil de AppArmor de una ruta como la **unión**
+    /// de lo concedido por todos los uid (#131): el perfil engancha por ruta y no
+    /// distingue uid, así que un solo archivo representa a todos y recomputarlo
+    /// desde uno solo pisaría los grants de los demás.
+    ///
+    /// Un archivo cuyo nombre no es un uid —los ajustes globales, los logs del
+    /// cortafuegos que viven en este mismo directorio— se saltea.
+    ///
+    /// **El error se propaga.** Un directorio que todavía no existe —un sistema
+    /// recién instalado, sin ninguna política— es la lista vacía, no un error. Pero
+    /// un fallo real al enumerar (permisos, E/S, una entrada ilegible) se devuelve
+    /// como `Err` en lugar de tragarse como «no hay uid»: para la unión del perfil,
+    /// una enumeración incompleta tomada por completa recomputaría desde menos uid
+    /// de los que hay y volvería a pisar grants ajenos —justo el defecto de #131—,
+    /// así que quien reconcilia tiene que abortar y dejar el perfil como estaba, no
+    /// aplicar una unión a medias.
+    pub fn uids_con_politica(&self) -> Result<Vec<u32>, String> {
+        let entradas = match std::fs::read_dir(&self.directory) {
+            Ok(entradas) => entradas,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "no se pudo enumerar {}: {e}",
+                    self.directory.display()
+                ))
+            }
+        };
+        let mut uids = Vec::new();
+        for entrada in entradas {
+            let entrada = entrada.map_err(|e| {
+                format!(
+                    "no se pudo leer una entrada de {}: {e}",
+                    self.directory.display()
+                )
+            })?;
+            let ruta = entrada.path();
+            if ruta
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                if let Some(uid) = ruta
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    uids.push(uid);
+                }
+            }
+        }
+        Ok(uids)
+    }
+
     pub fn save(&self, uid: u32, policy: &UserPolicy) -> Result<(), String> {
         std::fs::create_dir_all(&self.directory)
             .map_err(|e| format!("no se pudo crear {}: {e}", self.directory.display()))?;
@@ -1102,6 +1156,63 @@ mod tests {
         assert!(
             store.red_cortada_inicial().is_empty(),
             "settings.json no es un <uid>.json"
+        );
+    }
+
+    /// `uids_con_politica` devuelve sólo los uid de los `<uid>.json`: se saltean
+    /// los ajustes globales, los archivos de otra extensión y los nombres que no
+    /// son un uid.
+    #[test]
+    fn uids_con_politica_lista_solo_los_archivos_de_uid() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for nombre in [
+            "1000.json",
+            "0.json",
+            SETTINGS_FILE,
+            "abc.json",
+            "1001.txt",
+            "1002",
+        ] {
+            std::fs::write(dir.path().join(nombre), "{}").expect("write");
+        }
+        let store = PolicyStore::at(dir.path().to_path_buf());
+        let mut uids = store.uids_con_politica().expect("enumerar");
+        uids.sort_unstable();
+        assert_eq!(uids, vec![0, 1000]);
+    }
+
+    /// Un directorio que todavía no existe —un sistema recién instalado— se enumera
+    /// como vacío, sin romper: `NotFound` es «no hay política», no un error.
+    #[test]
+    fn uids_con_politica_de_un_directorio_inexistente_es_vacio() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = PolicyStore::at(dir.path().join("no-existe"));
+        assert!(store
+            .uids_con_politica()
+            .expect("vacío, no error")
+            .is_empty());
+    }
+
+    /// Un directorio que existe pero no se puede leer es un error, NO «sin
+    /// política»: confundirlos haría que la unión de perfiles siga con una lista
+    /// a medias. Necesita correr SIN root, que ignora los permisos.
+    #[test]
+    fn uids_con_politica_de_un_directorio_ilegible_es_error() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_ne!(
+            std::fs::metadata("/proc/self").expect("uid propio").uid(),
+            0,
+            "esta prueba exige correr SIN root: root ignora los permisos"
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("1000.json"), "{}").expect("write");
+        let store = PolicyStore::at(dir.path().to_path_buf());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let es_err = store.uids_con_politica().is_err();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            es_err,
+            "esperaba Err al enumerar un directorio ilegible, salió Ok"
         );
     }
 
