@@ -20,8 +20,9 @@ export const KNOWN_RESOURCES = [
 	'second-screen',
 	'location',
 	'input-capture',
-	// Inyectar teclado y puntero: lo pide vasak-connect para el KVM (teléfono→PC).
-	// Es el reverso de `input-capture`, que sólo lee el teclado.
+	// Inyectar eventos de puntero (mover, clic, scroll): lo pide vasak-connect para
+	// el KVM (teléfono→PC). El teclado es un segundo corte con su propio
+	// consentimiento. Es el reverso de `input-capture`, que sólo lee el teclado.
 	'input',
 	'account.email',
 	'account.calendar',
