@@ -23,6 +23,11 @@ resources:
     explanation: >-
       It will be able to see and record everything on screen, including other
       applications and what you type in them.
+  second-screen:
+    title: Let {0} use your phone as a second screen?
+    explanation: >-
+      It will turn your phone or tablet into an extended screen for this
+      computer, showing on it whatever you move onto that screen.
   location:
     title: Let {0} know where you are?
     explanation: It will be able to know your approximate location.

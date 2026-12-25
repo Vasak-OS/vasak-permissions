@@ -510,6 +510,23 @@ pub enum Resource {
     Microphone,
     /// Recording or capturing the screen.
     ScreenCapture,
+    /// Usar un dispositivo externo —un teléfono o una tablet— como una segunda
+    /// pantalla extendida del escritorio.
+    ///
+    /// Lo pide `vasak-connect` por su ruta de ejecutable, antes de crear la
+    /// salida headless en Wayfire y transmitirla al dispositivo pareado: la
+    /// pantalla extendida vive sólo en la PC y el teléfono la pinta.
+    ///
+    /// Como `files` y `web`, es **consentimiento, no una frontera**: lo hace
+    /// cumplir `vasak-connect` en espacio de usuario consultando este permiso, no
+    /// el kernel ni un perfil de AppArmor —por eso [`Self::is_enforceable`] es
+    /// falso—. Pero decidirlo sí cambia algo: negarlo corta la segunda pantalla y
+    /// permitirlo la habilita, así que entra en [`Self::decision_has_effect`]. No
+    /// se parece a [`Resource::ScreenCapture`], que sólo es chequeable contra una
+    /// identidad del portal: ésta se pide por ruta de binario, y si quedara fuera
+    /// de `decision_has_effect` el `CheckPermission("second-screen")` del demonio
+    /// fallaría con `NotSupported` y el recurso no sería chequeable.
+    SecondScreen,
     Location,
     /// Reading the keyboard globally: keyloggers and global shortcuts alike.
     InputCapture,
@@ -718,6 +735,7 @@ impl Resource {
                 // del teléfono pareado, así que negarlo corta esa inyección y
                 // permitirlo la abre: la decisión tiene efecto, como la cámara.
                 | Resource::Input
+                | Resource::SecondScreen
         )
     }
 
@@ -754,6 +772,7 @@ impl Resource {
             Resource::Camera => "camera".into(),
             Resource::Microphone => "microphone".into(),
             Resource::ScreenCapture => "screen-capture".into(),
+            Resource::SecondScreen => "second-screen".into(),
             Resource::Location => "location".into(),
             Resource::InputCapture => "input-capture".into(),
             Resource::Input => "input".into(),
@@ -778,6 +797,7 @@ impl Resource {
             "camera" => Some(Resource::Camera),
             "microphone" => Some(Resource::Microphone),
             "screen-capture" => Some(Resource::ScreenCapture),
+            "second-screen" => Some(Resource::SecondScreen),
             "location" => Some(Resource::Location),
             "input-capture" => Some(Resource::InputCapture),
             "input" => Some(Resource::Input),
@@ -1259,6 +1279,7 @@ mod tests {
             Resource::Camera,
             Resource::Microphone,
             Resource::ScreenCapture,
+            Resource::SecondScreen,
             Resource::Location,
             Resource::InputCapture,
             Resource::Input,
@@ -1371,6 +1392,64 @@ mod tests {
         assert_eq!(Resource::from_id("account.nonsense"), None);
         assert_eq!(Resource::from_id("account."), None);
         assert_eq!(Resource::from_id(""), None);
+    }
+
+    /// La segunda pantalla se escribe en disco como `second-screen`: si el
+    /// texto cambia, la decisión guardada deja de coincidir y se vuelve a
+    /// preguntar. Y `vasak-connect` la pide con ese mismo texto por el bus.
+    #[test]
+    fn la_segunda_pantalla_se_escribe_second_screen() {
+        assert_eq!(Resource::SecondScreen.as_id(), "second-screen");
+        assert_eq!(
+            Resource::from_id("second-screen"),
+            Some(Resource::SecondScreen)
+        );
+    }
+
+    /// La segunda pantalla es consentimiento en espacio de usuario, no una
+    /// frontera: `vasak-connect` consulta lo guardado antes de crear la salida.
+    /// Decidirla tiene que cambiar algo (si no, el servicio la rechaza con
+    /// `NotSupported` y el interruptor no se puede mover), y no se promete como
+    /// cumplida por el sistema, igual que `files` y `web`.
+    #[test]
+    fn la_segunda_pantalla_se_decide_pero_no_es_una_frontera() {
+        assert!(Resource::SecondScreen.decision_has_effect());
+        assert!(Resource::SecondScreen.decision_has_effect_for("/usr/bin/vasak-connect"));
+        assert!(!Resource::SecondScreen.is_enforceable());
+        // Por el portal no llega: no hay nada que guardar contra esa identidad.
+        let key = portal_key("com.google.Chrome").expect("identidad válida");
+        assert!(!Resource::SecondScreen.decision_has_effect_for(&key));
+    }
+
+    /// El texto que va a la política guardada (serde) tiene que coincidir con
+    /// el del bus (`as_id`): son dos caminos a disco y no pueden divergir.
+    #[test]
+    fn la_segunda_pantalla_se_serializa_igual_que_su_id() {
+        let json = serde_json::to_string(&Resource::SecondScreen).unwrap();
+        assert_eq!(json, "\"second-screen\"");
+        let back: Resource = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Resource::SecondScreen);
+        assert_eq!(json.trim_matches('"'), Resource::SecondScreen.as_id());
+    }
+
+    /// Es un recurso propio: no se confunde con la captura de pantalla, ni
+    /// una variante parecida se adivina.
+    #[test]
+    fn la_segunda_pantalla_no_es_la_captura_ni_se_adivina() {
+        assert_ne!(
+            Resource::from_id("second-screen"),
+            Resource::from_id("screen-capture")
+        );
+        for id in [
+            "second_screen",
+            "secondscreen",
+            "Second-Screen",
+            "second-screen ",
+            "second-screen.extra",
+            "second-screens",
+        ] {
+            assert_eq!(Resource::from_id(id), None, "{id} no tenía que reconocerse");
+        }
     }
 }
 

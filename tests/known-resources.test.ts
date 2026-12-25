@@ -78,6 +78,22 @@ describe('los recursos que el diálogo conoce', () => {
 		}
 	});
 
+	test('incluyen la segunda pantalla, con sus textos en los dos idiomas', () => {
+		expect(KNOWN_RESOURCES as readonly string[]).toContain('second-screen');
+		expect(isKnownResource('second-screen')).toBe(true);
+		for (const language of LANGUAGES) {
+			const secondScreen = catalog(language).resources['second-screen'];
+			expect(secondScreen?.title, `${language}.yml: second-screen.title`).toContain('{0}');
+			expect(secondScreen?.explanation, `${language}.yml: second-screen.explanation`).toBeString();
+		}
+	});
+
+	test('un id parecido al de la segunda pantalla no se reconoce', () => {
+		for (const id of ['second_screen', 'secondscreen', 'Second-Screen', 'second-screens']) {
+			expect(isKnownResource(id), id).toBe(false);
+		}
+	});
+
 	test('incluyen el historial de correo de la libreta', () => {
 		expect(KNOWN_RESOURCES as readonly string[]).toContain(EMAIL_INTERACTIONS);
 		expect(isKnownResource(EMAIL_INTERACTIONS)).toBe(true);
