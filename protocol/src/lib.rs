@@ -315,6 +315,48 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
     ),
 ];
 
+/// Recursos que sólo un consumidor del sistema puede pedir.
+///
+/// Al revés que [`SCOPED_BINARIES`], que acota un binario a un conjunto de
+/// recursos, esto acota un recurso a un **único** binario: hoy `input` —el
+/// control del puntero del KVM—, que sólo consulta `vasak-connect`
+/// (decisión #4). Cualquier otro caller queda rechazado sin abrir el diálogo
+/// de consentimiento, igual que un binario acotado que pide algo fuera de su
+/// alcance.
+///
+/// La identidad es la ruta del ejecutable fijada desde `/proc`, exactamente
+/// como las claves de [`SCOPED_BINARIES`]: la ruta absoluta bajo `/usr/bin`.
+const RESOURCE_SOLE_REQUESTER: [(&str, &str); 1] = [("input", "/usr/bin/vasak-connect")];
+
+/// Si `binary_path` es el único requester autorizado de `resource_id`, cuando
+/// ese recurso está acotado a un único consumidor. `None` si el recurso no
+/// figura en [`RESOURCE_SOLE_REQUESTER`].
+///
+/// En compilaciones de depuración se empareja además por nombre de archivo
+/// bajo `VASAK_PERMISSIONS_TEST_ROOT`, para poder ejercitar el límite desde una
+/// copia de trabajo sin instalar nada, igual que [`scope_of`] e [`is_delegate`].
+/// Queda fuera de release por completo: en release el match es exacto contra la
+/// ruta absoluta.
+fn sole_requester_allows(binary_path: &str, resource_id: &str) -> Option<bool> {
+    let (_, requester) = RESOURCE_SOLE_REQUESTER
+        .iter()
+        .find(|(resource, _)| *resource == resource_id)?;
+
+    if *requester == binary_path {
+        return Some(true);
+    }
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_some()
+        && std::path::Path::new(requester).file_name()
+            == std::path::Path::new(binary_path).file_name()
+    {
+        return Some(true);
+    }
+
+    Some(false)
+}
+
 /// Si `binary_path` puede llegar a pedir `resource_id`.
 ///
 /// Verdadero para todo lo que no esté en la lista: ver arriba por qué.
@@ -327,6 +369,13 @@ pub fn may_request(binary_path: &str, resource_id: &str) -> bool {
     // fuera de alcance.
     if resource_id == "network" {
         return true;
+    }
+    // Un recurso acotado a un único consumidor —hoy `input`, control del puntero
+    // del KVM, que sólo pide `vasak-connect` (decisión #4)— no cae en el default
+    // permisivo del `match` de abajo: fuera de su requester se niega sin diálogo.
+    // El resto de los recursos siguen el camino de siempre.
+    if let Some(allowed) = sole_requester_allows(binary_path, resource_id) {
+        return allowed;
     }
     match scope_of(binary_path) {
         Some(scope) => scope.contains(&resource_id),
