@@ -3046,6 +3046,85 @@ mod tests_reask {
         assert_eq!(policy.decision(binary, "camera"), Decision::Unknown);
     }
 
+    /// Concede `resource` a `binary` para `uid` y reconcilia el perfil igual que
+    /// `set_permission` (política ya actualizada en memoria, `ahora` calculado
+    /// desde ella). `reconciliar_excepcion` guarda la política.
+    async fn conceder_y_reconciliar(
+        service: &PermissionService,
+        uid: u32,
+        binary: &str,
+        resource: &str,
+    ) {
+        let mut policy = service.store.load(uid).unwrap();
+        policy.record(&app(binary), resource, Decision::Allowed, true);
+        let ahora = excepcion::permitidos_de(&policy, binary);
+        service
+            .reconciliar_excepcion(uid, binary, resource, &policy, &ahora)
+            .await
+            .expect("con el parser stub, reconciliar tiene que salir bien");
+    }
+
+    /// #131: el perfil de AppArmor es machine-wide y engancha por ruta, sin
+    /// dimensión por uid. Si dos usuarios conceden cosas distintas a la misma
+    /// ruta, el perfil tiene que ser la UNIÓN: el segundo en editar no puede
+    /// pisar el grant del primero. Hermética (parser stub `/bin/true`). Sin la
+    /// unión, el perfil se recomputaba sólo desde la política de quien llamaba y
+    /// la cámara de 1000 se perdía al conceder el micrófono 1001.
+    #[tokio::test]
+    async fn dos_usuarios_con_grants_distintos_dejan_el_perfil_con_la_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/true");
+        let binary = "/usr/bin/vasak-connect";
+
+        conceder_y_reconciliar(&service, 1000, binary, "camera").await;
+        conceder_y_reconciliar(&service, 1001, binary, "microphone").await;
+
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        let texto = std::fs::read_to_string(&perfil).expect("el perfil tiene que existir");
+        assert!(
+            !texto.contains("deny /dev/video"),
+            "la cámara de 1000 se perdió al editar 1001:\n{texto}"
+        );
+        assert!(
+            !texto.contains("deny /dev/snd/pcmC*D*c"),
+            "el micrófono de 1001 no quedó concedido:\n{texto}"
+        );
+    }
+
+    /// #131: olvidar el programa para un uid no retira un grant que otro uid
+    /// todavía tiene sobre la misma ruta: el perfil sigue en pie y concede la
+    /// cámara. Sin la unión, olvidar recomputaba un conjunto vacío y borraba el
+    /// perfil de todos.
+    #[tokio::test]
+    async fn olvidar_conserva_el_perfil_si_otro_usuario_aun_concede() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/true");
+        let binary = "/usr/bin/vasak-connect";
+
+        conceder_y_reconciliar(&service, 1000, binary, "camera").await;
+        conceder_y_reconciliar(&service, 1001, binary, "camera").await;
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        assert!(perfil.exists(), "precondición: el perfil existe");
+
+        service
+            .olvidar_programa(1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        let texto = std::fs::read_to_string(&perfil)
+            .expect("1001 todavía concede la cámara: el perfil no se podía borrar");
+        assert!(
+            !texto.contains("deny /dev/video"),
+            "la cámara de 1001 se perdió al olvidar 1000:\n{texto}"
+        );
+        let de_1000 = service.store.load(1000).unwrap();
+        assert_eq!(de_1000.decision(binary, "camera"), Decision::Unknown);
+        let de_1001 = service.store.load(1001).unwrap();
+        assert_eq!(de_1001.decision(binary, "camera"), Decision::Allowed);
+    }
+
     /// Si retirar el perfil falla (parser stub `/bin/false`), el olvido no se da
     /// por hecho: la política no queda a medias (decisión borrada con el perfil
     /// aún concediendo). Hermética, como la anterior.
