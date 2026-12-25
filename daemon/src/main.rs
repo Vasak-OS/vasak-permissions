@@ -291,6 +291,38 @@ async fn caller_of(connection: &Connection, header: &Header<'_>) -> Result<Pinne
 }
 
 impl PermissionService {
+    /// Emite `PermissionChanged` si el cambio quedó persistido, y sólo entonces.
+    ///
+    /// Lleva el uid y el recurso, nunca la decisión (ver `permission_changed`). El
+    /// suscriptor re-consulta `CheckPermission`. Si el emisor no se puede armar o
+    /// la emisión falla, se registra y se sigue: el cambio ya quedó guardado, así
+    /// que un error de aviso no se convierte en un fallo del método. Por eso no
+    /// devuelve nada. Separado de `set_permission` para poder probarlo sin polkit.
+    async fn avisar_cambio(
+        connection: &Connection,
+        uid: u32,
+        resource_id: &str,
+        resultado: &zbus::fdo::Result<()>,
+    ) {
+        if resultado.is_err() {
+            return;
+        }
+        match SignalEmitter::new(connection, SERVICE_PATH) {
+            Ok(emisor) => {
+                if let Err(e) = Self::permission_changed(&emisor, uid, resource_id).await {
+                    tracing::debug!(
+                        "No se pudo emitir PermissionChanged ({SERVICE_INTERFACE}): {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::debug!("No se pudo armar el emisor de PermissionChanged: {e}");
+            }
+        }
+    }
+}
+
+impl PermissionService {
     /// Identifica al llamante y exige que sea el agente instalado.
     ///
     /// La comprobación es contra una ruta absoluta y nada más, igual que la del
@@ -1129,27 +1161,8 @@ impl PermissionService {
         };
 
         // Avisa en vivo de un cambio exitoso —concesión o revocación—, ya
-        // persistido: lleva el uid y el recurso, nunca la decisión (ver
-        // `permission_changed`). El suscriptor re-consulta `CheckPermission`. Si
-        // el emisor no se puede armar, se registra y se sigue: el cambio ya quedó
-        // guardado, así que no se convierte un error de aviso en un fallo del
-        // método.
-        if resultado.is_ok() {
-            match SignalEmitter::new(connection, SERVICE_PATH) {
-                Ok(emisor) => {
-                    if let Err(e) =
-                        Self::permission_changed(&emisor, caller.uid, &resource_id).await
-                    {
-                        tracing::debug!(
-                            "No se pudo emitir PermissionChanged ({SERVICE_INTERFACE}): {e}"
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!("No se pudo armar el emisor de PermissionChanged: {e}");
-                }
-            }
-        }
+        // persistido (ver `avisar_cambio`). Nunca cambia el resultado del método.
+        Self::avisar_cambio(connection, caller.uid, &resource_id, &resultado).await;
 
         resultado
     }
@@ -2248,6 +2261,86 @@ mod tests_interfaz {
             !senal.contains(r#"type="b""#),
             "la señal no puede cargar la decisión: {senal}"
         );
+    }
+
+    /// Conexión punto a punto entre dos extremos, sin bus: devuelve (servicio, oyente).
+    async fn par_de_conexiones() -> (Connection, Connection) {
+        let (lado_servicio, lado_oyente) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let (servicio, oyente) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(lado_servicio)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .build(),
+            zbus::connection::Builder::unix_stream(lado_oyente)
+                .p2p()
+                .build(),
+        )
+        .unwrap();
+        (servicio, oyente)
+    }
+
+    /// Cuenta las señales `PermissionChanged` que llegan al oyente y devuelve sus
+    /// cuerpos `(uid, recurso)`. Se corta con un mensaje `Fin` posterior: los mensajes
+    /// de una conexión llegan en orden, así que cuando el `Fin` llega ya llegó
+    /// todo lo emitido antes, sin dormir.
+    async fn senales_recibidas(servicio: &Connection, oyente: &Connection) -> Vec<(u32, String)> {
+        use futures_util::StreamExt;
+        let mut flujo = zbus::MessageStream::from(oyente);
+        servicio
+            .emit_signal(
+                None::<&str>,
+                SERVICE_PATH,
+                "ar.net.vasak.os.Test",
+                "Fin",
+                &(),
+            )
+            .await
+            .unwrap();
+        let mut vistas = Vec::new();
+        while let Some(msg) = flujo.next().await {
+            let msg = msg.unwrap();
+            let h = msg.header();
+            match h.member().map(|m| m.as_str()) {
+                Some("Fin") => break,
+                Some("PermissionChanged") => {
+                    vistas.push(msg.body().deserialize::<(u32, String)>().unwrap())
+                }
+                _ => {}
+            }
+        }
+        vistas
+    }
+
+    /// Un cambio persistido emite `PermissionChanged` exactamente una vez, con el
+    /// uid y el recurso y nada más: el cuerpo es `(u, s)`, sin decisión ni ruta.
+    #[tokio::test]
+    async fn un_cambio_persistido_emite_permission_changed_una_vez_con_uid_y_recurso() {
+        let (servicio, oyente) = par_de_conexiones().await;
+        PermissionService::avisar_cambio(&servicio, 1000, "input", &Ok(())).await;
+        let vistas = senales_recibidas(&servicio, &oyente).await;
+        assert_eq!(vistas, vec![(1000, "input".to_string())]);
+    }
+
+    /// Un cambio que falló antes de persistir (polkit niega, fuera de alcance,
+    /// error al guardar) no avisa de nada: no hay cambio que refrescar.
+    #[tokio::test]
+    async fn un_cambio_que_fallo_no_emite_permission_changed() {
+        let (servicio, oyente) = par_de_conexiones().await;
+        let fallo: zbus::fdo::Result<()> = Err(FdoError::AccessDenied("no".into()));
+        PermissionService::avisar_cambio(&servicio, 1000, "input", &fallo).await;
+        assert!(senales_recibidas(&servicio, &oyente).await.is_empty());
+    }
+
+    /// Si la emisión falla (el otro extremo se fue), el aviso no hace caer al
+    /// método: el cambio ya quedó guardado y `avisar_cambio` no devuelve error.
+    #[tokio::test]
+    async fn un_fallo_de_emision_no_tumba_el_cambio_ya_persistido() {
+        let (servicio, oyente) = par_de_conexiones().await;
+        drop(oyente);
+        // No entra en pánico ni propaga: el tipo de retorno es `()`.
+        PermissionService::avisar_cambio(&servicio, 1000, "input", &Ok(())).await;
     }
 
     /// El bloqueo por dominio (M2) expone `SetDomainRule` y `ListDomainRules` con
