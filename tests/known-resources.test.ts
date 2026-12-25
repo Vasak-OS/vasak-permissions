@@ -66,7 +66,7 @@ describe('los recursos que el diálogo conoce', () => {
 		}
 	});
 
-	test('incluyen input (teclado y mouse del teléfono), distinto de input-capture', () => {
+	test('incluyen input (control del puntero del teléfono), distinto de input-capture', () => {
 		expect(KNOWN_RESOURCES as readonly string[]).toContain('input');
 		expect(isKnownResource('input')).toBe(true);
 		expect(isKnownResource('input-capture')).toBe(true);

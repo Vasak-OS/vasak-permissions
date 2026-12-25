@@ -530,26 +530,30 @@ pub enum Resource {
     Location,
     /// Reading the keyboard globally: keyloggers and global shortcuts alike.
     InputCapture,
-    /// Inyectar teclado y puntero en la sesión: mover el puntero, hacer clic,
-    /// scrollear y escribir, como si lo hiciera la propia persona.
+    /// Inyectar eventos de **puntero** en la sesión: mover el puntero, hacer
+    /// clic y scrollear, como si lo hiciera la propia persona. El teclado queda
+    /// para un segundo corte y **requerirá su propio consentimiento**: este
+    /// permiso, y el diálogo que lo concede, son sólo del puntero y no autorizan
+    /// teclear.
     ///
-    /// Es el reverso de [`Resource::InputCapture`] —ésa **lee** el teclado,
-    /// ésta lo **escribe**— y no se confunden ni en el id (`input` contra
-    /// `input-capture`) ni en el diálogo.
+    /// Comparte la clase —entrada— de [`Resource::InputCapture`] pero es su
+    /// reverso y no se confunden ni en el id (`input` contra `input-capture`)
+    /// ni en el diálogo: `input-capture` **lee** el teclado; `input` **escribe**
+    /// eventos de puntero.
     ///
     /// Lo pide `vasak-connect` para el KVM (teléfono→PC, vasak-connect#27):
-    /// cuando el teléfono pareado manda un evento de entrada, el daemon
+    /// cuando el teléfono pareado manda un evento de puntero, el daemon
     /// **consulta** este permiso antes de inyectarlo y respeta la respuesta,
     /// igual que ya hace con la cámara del teléfono. Es un binario del sistema
     /// sin perfil que lo limite, así que `is_enforceable` es falso: el corte
     /// duro lo pone el filtro de globales de Wayfire, que sólo le entrega los
     /// protocolos de entrada virtual a `vasak-connect` (la otra puerta de la
     /// decisión 4). Este permiso es la **decisión global** de la persona —el
-    /// teléfono puede o no controlar el teclado y el mouse—, revocable desde
-    /// Privacidad y seguridad; el corte fino **por dispositivo** no vive acá,
-    /// lo lleva `vasak-connect` con el estado de pareo de cada teléfono. Como
-    /// la cámara, negarlo cambia algo (`decision_has_effect`): el daemon lo
-    /// consulta, así que el interruptor se mueve y se guarda.
+    /// teléfono puede o no controlar el puntero—, revocable desde Privacidad y
+    /// seguridad; el corte fino **por dispositivo** no vive acá, lo lleva
+    /// `vasak-connect` con el estado de pareo de cada teléfono. Como la cámara,
+    /// negarlo cambia algo (`decision_has_effect`): el daemon lo consulta, así
+    /// que el interruptor se mueve y se guarda.
     Input,
     /// El egreso de red por `connect()` de una aplicación.
     ///
@@ -1307,9 +1311,9 @@ mod tests {
         }
     }
 
-    /// `input` inyecta teclado y puntero (KVM del teléfono); `input-capture` lo
-    /// lee. Son recursos distintos y sus ids no se pueden pisar ni confundir por
-    /// prefijo: si `from_id` los mezclara, negar uno cortaría el otro.
+    /// `input` inyecta eventos de puntero (KVM del teléfono); `input-capture`
+    /// lee el teclado. Son recursos distintos y sus ids no se pueden pisar ni
+    /// confundir por prefijo: si `from_id` los mezclara, negar uno cortaría el otro.
     #[test]
     fn input_no_se_confunde_con_input_capture() {
         assert_eq!(Resource::from_id("input"), Some(Resource::Input));
