@@ -1193,6 +1193,26 @@ mod tests {
             .is_empty());
     }
 
+    /// Un directorio que existe pero no se puede leer es un error, NO «sin
+    /// política»: confundirlos haría que la unión de perfiles siga con una lista
+    /// a medias. Necesita correr SIN root, que ignora los permisos.
+    #[test]
+    fn uids_con_politica_de_un_directorio_ilegible_es_error() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_ne!(
+            std::fs::metadata("/proc/self").expect("uid propio").uid(),
+            0,
+            "esta prueba exige correr SIN root: root ignora los permisos"
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("1000.json"), "{}").expect("write");
+        let store = PolicyStore::at(dir.path().to_path_buf());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let resultado = store.uids_con_politica();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(resultado.is_err(), "esperaba Err, salió {resultado:?}");
+    }
+
     /// Un archivo de ajustes dañado no se trata como «prendido»: ante la duda, el
     /// log queda apagado (el valor seguro para un interruptor de log).
     #[test]

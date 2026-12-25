@@ -3179,6 +3179,75 @@ mod tests_reask {
         );
     }
 
+    /// #131: si no se puede enumerar quién tiene política (el directorio del
+    /// almacén ilegible), la reconciliación ABORTA antes de tocar el perfil. Seguir
+    /// con una unión incompleta recomputaría desde menos uid de los que hay y
+    /// pisaría el grant de otro. El parser es un stub que anota cada invocación:
+    /// así se ve que no se aplicó nada, y no sólo que el archivo coincide (un
+    /// guardado fallido restauraría el texto previo y lo taparía). Necesita correr
+    /// SIN root, que ignora los permisos del directorio.
+    #[tokio::test]
+    async fn si_no_se_pueden_enumerar_los_uid_la_reconciliacion_no_toca_el_perfil() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_ne!(
+            std::fs::metadata("/proc/self")
+                .expect("no se pudo leer el uid propio")
+                .uid(),
+            0,
+            "esta prueba exige correr SIN root: root ignora los permisos del directorio"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let aparte = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        // Perfiles y parser fuera del almacén: así el directorio ilegible sólo
+        // afecta a la enumeración.
+        service.apparmor_dir = aparte.path().join("apparmor.d");
+        std::fs::create_dir_all(&service.apparmor_dir).unwrap();
+        let registro = aparte.path().join("invocaciones.log");
+        let parser = aparte.path().join("parser.sh");
+        std::fs::write(
+            &parser,
+            format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", registro.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&parser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        service.apparmor_parser = parser;
+        let binary = "/usr/bin/vasak-connect";
+
+        // Perfil previo: la unión de la cámara de 1000 y el micrófono de 1001.
+        conceder_y_reconciliar(&service, 1000, binary, "camera").await;
+        conceder_y_reconciliar(&service, 1001, binary, "microphone").await;
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        let antes = std::fs::read_to_string(&perfil).unwrap();
+        assert!(!antes.contains("deny /dev/video") && !antes.contains("deny /dev/snd/pcmC*D*c"));
+        let _ = std::fs::remove_file(&registro);
+
+        // 1000 vuelve a reconciliar su cámara con el almacén ilegible.
+        let mut policy = service.store.load(1000).unwrap();
+        policy.record(&app(binary), "camera", Decision::Allowed, true);
+        let ahora = excepcion::permitidos_de(&policy, binary);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let resultado = service
+            .reconciliar_excepcion(1000, binary, "camera", &policy, &ahora)
+            .await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = resultado.expect_err("sin poder enumerar los uid, tiene que fallar");
+        assert!(
+            error.to_string().contains("enumerar"),
+            "tenía que abortar por la enumeración, no por otra cosa: {error}"
+        );
+        assert!(
+            !registro.exists(),
+            "el parser no tenía que invocarse: el perfil no se toca"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&perfil).unwrap(),
+            antes,
+            "el perfil tenía que quedar exactamente como estaba"
+        );
+    }
+
     /// Si retirar el perfil falla (parser stub `/bin/false`), el olvido no se da
     /// por hecho: la política no queda a medias (decisión borrada con el perfil
     /// aún concediendo). Hermética, como la anterior.
