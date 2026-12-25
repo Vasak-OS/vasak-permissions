@@ -1092,41 +1092,66 @@ impl PermissionService {
         // podido guardar la decisión. O sea que sin esta rama el interruptor de
         // la pantalla fallaría siempre, que es justo lo que este cambio existe
         // para arreglar.
-        if vasak_permissions_protocol::is_portal_key(&binary_path) {
+        // Persiste el cambio por la vía que corresponda al recurso y captura el
+        // resultado. Cada rama deja la política guardada; la señal
+        // `PermissionChanged` se emite una sola vez al final, recién cuando el
+        // cambio quedó en disco, sea cual sea la vía.
+        let resultado = if vasak_permissions_protocol::is_portal_key(&binary_path) {
             policy.record(
                 &application,
                 &resource_id,
                 Decision::from_answer(allowed),
                 true,
             );
-            return self
-                .store
+            self.store
                 .save(caller.uid, &policy)
-                .map_err(FdoError::Failed);
-        }
-
-        // La red la hace cumplir el cortafuegos eBPF, no un perfil de AppArmor:
-        // se guarda la política y se resincroniza el mapa con los pids vivos de
-        // ese ejecutable. Se suelta el candado de escritura antes, porque
-        // `guardar_red` lo vuelve a tomar. La lógica está aparte para poder
-        // probarla sin un bus.
-        if resource_id == "network" {
+                .map_err(FdoError::Failed)
+        } else if resource_id == "network" {
+            // La red la hace cumplir el cortafuegos eBPF, no un perfil de
+            // AppArmor: se guarda la política y se resincroniza el mapa con los
+            // pids vivos de ese ejecutable. Se suelta el candado de escritura
+            // antes, porque `guardar_red` lo vuelve a tomar. La lógica está
+            // aparte para poder probarla sin un bus.
             drop(_guard);
-            return self.guardar_red(caller.uid, binary_path, allowed).await;
+            self.guardar_red(caller.uid, binary_path, allowed).await
+        } else {
+            // `false`: esto es la pantalla fijando una decisión, no el programa
+            // preguntando. Si ya era de los que preguntan, `record` lo conserva.
+            policy.record(
+                &application,
+                &resource_id,
+                Decision::from_answer(allowed),
+                false,
+            );
+            let ahora = excepcion::permitidos_de(&policy, &binary_path);
+            self.reconciliar_excepcion(caller.uid, &binary_path, &resource_id, &policy, &ahora)
+                .await
+        };
+
+        // Avisa en vivo de un cambio exitoso —concesión o revocación—, ya
+        // persistido: lleva el uid y el recurso, nunca la decisión (ver
+        // `permission_changed`). El suscriptor re-consulta `CheckPermission`. Si
+        // el emisor no se puede armar, se registra y se sigue: el cambio ya quedó
+        // guardado, así que no se convierte un error de aviso en un fallo del
+        // método.
+        if resultado.is_ok() {
+            match SignalEmitter::new(connection, SERVICE_PATH) {
+                Ok(emisor) => {
+                    if let Err(e) =
+                        Self::permission_changed(&emisor, caller.uid, &resource_id).await
+                    {
+                        tracing::debug!(
+                            "No se pudo emitir PermissionChanged ({SERVICE_INTERFACE}): {e}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("No se pudo armar el emisor de PermissionChanged: {e}");
+                }
+            }
         }
 
-        // `false`: esto es la pantalla fijando una decisión, no el programa
-        // preguntando. Si ya era de los que preguntan, `record` lo conserva.
-        policy.record(
-            &application,
-            &resource_id,
-            Decision::from_answer(allowed),
-            false,
-        );
-        let ahora = excepcion::permitidos_de(&policy, &binary_path);
-
-        self.reconciliar_excepcion(caller.uid, &binary_path, &resource_id, &policy, &ahora)
-            .await
+        resultado
     }
 
     /// Forgets a program entirely, so the next time it asks the user is asked
@@ -1410,6 +1435,24 @@ impl PermissionService {
     /// por su uid y sólo le da lo suyo.
     #[zbus(signal)]
     async fn connection_observed(emisor: &SignalEmitter<'_>, uid: u32) -> zbus::Result<()>;
+
+    /// Avisa de que un permiso **cambió** para un usuario —concesión o
+    /// revocación—, para que un cliente suscrito se refresque en vivo sin sondear.
+    /// El daemon de `vasak-connect` la usa para cortar la inyección del teléfono en
+    /// cuanto se revoca el recurso maestro `input` (#4).
+    ///
+    /// Lleva **sólo** el uid y el `resource_id` que cambió; nunca `binary_path` ni
+    /// la decisión. La señal viaja por el bus del sistema y se entrega a cualquiera,
+    /// así que no puede cargar datos sensibles ni el veredicto. Es un «refrescá»: el
+    /// suscriptor vuelve a consultar `CheckPermission`, el método filtrado y
+    /// autoritativo. Mismo patrón de privacidad que `ConnectionObserved`, que sólo
+    /// lleva el uid.
+    #[zbus(signal)]
+    async fn permission_changed(
+        emisor: &SignalEmitter<'_>,
+        uid: u32,
+        resource_id: &str,
+    ) -> zbus::Result<()>;
 
     /// Prende o apaga una regla de **bloqueo por dominio** por aplicación (M2 del
     /// #93): a `binary_path` se le corta (o se le restaura) el egreso al `domain`.
@@ -2180,6 +2223,31 @@ mod tests_interfaz {
             "la señal lleva un solo argumento: {senal}"
         );
         assert!(senal.contains(r#"type="u""#), "{senal}");
+    }
+
+    /// La señal de cambio de permiso aparece en el XML y lleva el uid (`u`) y el
+    /// recurso (`s`), nada más: nunca el `binary_path` ni la decisión. Igual que
+    /// `ConnectionObserved`, viaja por el bus del sistema y se entrega a
+    /// cualquiera, así que cargar el veredicto (un `b`) filtraría lo decidido para
+    /// una persona. El suscriptor re-consulta `CheckPermission`, que sí filtra.
+    #[test]
+    fn la_senal_de_cambio_de_permiso_lleva_uid_y_recurso_sin_la_decision() {
+        let xml = introspeccion();
+        let inicio = xml
+            .find(r#"<signal name="PermissionChanged">"#)
+            .unwrap_or_else(|| panic!("falta la señal PermissionChanged en:\n{xml}"));
+        let senal = &xml[inicio..inicio + xml[inicio..].find("</signal>").unwrap()];
+        assert_eq!(
+            senal.matches("<arg").count(),
+            2,
+            "la señal lleva uid y recurso, y nada más: {senal}"
+        );
+        assert!(senal.contains(r#"type="u""#), "{senal}");
+        assert!(senal.contains(r#"type="s""#), "{senal}");
+        assert!(
+            !senal.contains(r#"type="b""#),
+            "la señal no puede cargar la decisión: {senal}"
+        );
     }
 
     /// El bloqueo por dominio (M2) expone `SetDomainRule` y `ListDomainRules` con
