@@ -1756,6 +1756,24 @@ mod delegation_tests {
         ));
     }
 
+    /// La segunda pantalla se acepta contra el ejecutable de `vasak-connect`
+    /// (consentimiento, no frontera) y no contra el portal. Sin esto el servicio
+    /// la rechazaba con `NotSupported` y la persona no podía decidirla.
+    #[test]
+    fn el_servicio_acepta_la_segunda_pantalla_de_connect() {
+        assert!(check_resource("second-screen", "/usr/bin/vasak-connect").is_ok());
+        let key =
+            vasak_permissions_protocol::portal_key("com.google.Chrome").expect("identidad válida");
+        assert!(matches!(
+            check_resource("second-screen", &key),
+            Err(FdoError::NotSupported(_))
+        ));
+        assert!(matches!(
+            check_resource("second-screen.extra", "/usr/bin/vasak-connect"),
+            Err(FdoError::InvalidArgs(_))
+        ));
+    }
+
     /// Un área inventada es un recurso desconocido, y contra una identidad del
     /// portal no hay nada que guardar: por ahí no llega ninguna lectura.
     #[test]

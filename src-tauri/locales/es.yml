@@ -23,6 +23,11 @@ resources:
     explanation: >-
       Va a poder ver y grabar todo lo que se muestre, incluidas otras
       aplicaciones y lo que escribas en ellas.
+  second-screen:
+    title: ¿Querés que {0} use tu teléfono como segunda pantalla?
+    explanation: >-
+      Va a convertir tu teléfono o tablet en una pantalla extendida de este
+      equipo, mostrando en él lo que muevas a esa pantalla.
   location:
     title: ¿Querés que {0} sepa dónde estás?
     explanation: Va a poder conocer tu ubicación aproximada.
