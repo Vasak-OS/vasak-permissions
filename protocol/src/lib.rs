@@ -52,6 +52,25 @@ pub const RECORD_PORTAL_DECISION_METHOD: &str = "RecordPortalDecision";
 /// para todos sin que nada diga por qué.
 pub const QUERY_PERMISSION_FOR_METHOD: &str = "QueryPermissionFor";
 
+/// Lo que ya se decidió para el **propio** llamante, sin preguntar, sin guardar
+/// y sin dejar rastro.
+///
+/// Es la variante de lectura pura de `CheckPermission`: no abre diálogo, no
+/// audita y no muta nada. La llama por esta cadena un proceso que se compila por
+/// separado —`vasak-connect`, al rehacer su chequeo del KVM— para re-consultar
+/// el permiso maestro `input` sin molestar a la persona ni ensuciar la auditoría
+/// con un rastro por cada re-chequeo. La decisión real ya se tomó y se auditó por
+/// `CheckPermission`; esto sólo relee. Un renombre de este lado compila perfecto
+/// y deja a `vasak-connect` llamando a un método que no existe.
+///
+/// Toma un solo argumento —el id del recurso— y contesta una cadena (`allowed`,
+/// `denied` o `unknown`). La identidad del llamante sale de la **conexión**, no
+/// de un parámetro, así que una aplicación sólo puede consultar por sí misma;
+/// para leer por otro proceso está `QueryPermissionFor`, acotado a delegados.
+/// Una prueba del demonio comprueba que la interfaz exporte este nombre con esa
+/// firma.
+pub const QUERY_PERMISSION_METHOD: &str = "QueryPermission";
+
 /// El método con el que una aplicación se vuelve a pedir **a sí misma** un
 /// permiso: olvida su propia decisión sobre un recurso para que el próximo
 /// chequeo vuelva a abrir el diálogo.

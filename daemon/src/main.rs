@@ -1181,6 +1181,56 @@ impl PermissionService {
         Ok(stored.as_id().to_string())
     }
 
+    /// Lo que ya se decidió para el **propio** llamante, **sin preguntar y sin
+    /// efectos**.
+    ///
+    /// Es la variante de lectura pura de `CheckPermission`: misma lógica de
+    /// lectura, pero sin diálogo, sin auditoría y sin tocar estado. La usa
+    /// `vasak-connect` para re-consultar el permiso maestro `input` al rehacer su
+    /// chequeo del KVM: abrir un diálogo o dejar rastro en la auditoría por cada
+    /// re-chequeo sería ruido, y la decisión real ya se tomó —y se auditó— por
+    /// `CheckPermission`. Acá sólo se relee.
+    ///
+    /// A diferencia de `QueryPermissionFor`, no es para delegados: la identidad
+    /// sale de la **conexión** (el ejecutable detrás del pid del llamante), no de
+    /// un parámetro, así que una aplicación sólo puede consultar **por sí misma**.
+    /// Y a diferencia de aquél, un `unknown` no se anota ni se avisa: esto no hace
+    /// cumplir nada, sólo lee, así que no deja constancia de un bloqueo que nadie
+    /// provocó —no escribe `observed_block`, no audita, no toca el mapa de
+    /// generaciones ni el `write_lock`—.
+    ///
+    /// Devuelve `allowed`, `denied` o `unknown`. `unknown` no es «permitido»:
+    /// quien llame tiene que tratarlo como negado, igual que en
+    /// `QueryPermissionFor`.
+    async fn query_permission(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        resource_id: String,
+    ) -> zbus::fdo::Result<String> {
+        // La identidad del LLAMANTE directo, no un sujeto delegado: una lectura
+        // pura por sí mismo no necesita —ni debe pasar por— el gate de delegados.
+        let caller = caller_of(connection, &header).await?;
+        check_resource(&resource_id, &caller.binary_path())?;
+
+        // Fuera del alcance declarado no hay nada que leer: es «no», igual que
+        // en `decide` y `query_permission_for`, y por el mismo motivo.
+        if !vasak_permissions_protocol::may_request(&caller.binary_path(), &resource_id) {
+            return Ok(Decision::Denied.as_id().to_string());
+        }
+
+        // Lectura pura: `store.load().decision()`. No se abre diálogo con
+        // `agent::ask`, no se llama `anotar_y_avisar` (ni audit ni aviso), y no se
+        // toca `generations`/`write_lock`. Un `unknown` se devuelve tal cual.
+        let stored = self
+            .store
+            .load(caller.uid)
+            .map_err(FdoError::Failed)?
+            .decision(&caller.binary_path(), &resource_id);
+
+        Ok(stored.as_id().to_string())
+    }
+
     /// Everything decided for the calling user, as JSON, for the settings
     /// screen. A caller only ever sees its own user's policy.
     async fn list_permissions(
