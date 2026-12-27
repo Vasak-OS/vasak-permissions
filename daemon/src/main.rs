@@ -1237,6 +1237,12 @@ impl PermissionService {
     ) -> zbus::fdo::Result<String> {
         // La identidad del LLAMANTE directo, no un sujeto delegado: una lectura
         // pura por sí mismo no necesita —ni debe pasar por— el gate de delegados.
+        //
+        // Invariante: este método es sólo `caller_of` + delegar, nada en el medio.
+        // Toda la lógica —y la garantía de «no deja rastro»— vive en
+        // `leer_decision_propia`, que es lo que cubren las pruebas. Agregar acá un
+        // efecto (auditar, `observed_block`, escribir el almacén) rompería esa
+        // garantía sin que ninguna prueba de comportamiento lo cace: no se hace.
         let caller = caller_of(connection, &header).await?;
         self.leer_decision_propia(caller.uid, &caller.binary_path(), &resource_id)
     }
