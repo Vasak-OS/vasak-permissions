@@ -1329,4 +1329,45 @@ mod tests {
         assert!(politica.forget(&key));
         assert_eq!(politica.decision(&key, "screen-capture"), Decision::Unknown);
     }
+
+    /// La primera decisión de un recurso (viene de `Unknown`) cuenta como cambio,
+    /// repetirla no, y pasar a otro valor vuelve a contar: es lo que gobierna si
+    /// `PermissionChanged` se emite.
+    #[test]
+    fn record_avisa_cambio_solo_cuando_el_veredicto_efectivo_se_mueve() {
+        let app = application("/usr/bin/vasak-mail");
+        let mut politica = UserPolicy::default();
+
+        assert!(
+            politica.record(&app, "camera", Decision::Allowed, false),
+            "de Unknown a Allowed es un cambio"
+        );
+        assert!(
+            !politica.record(&app, "camera", Decision::Allowed, false),
+            "repetir el mismo valor no cambia el veredicto"
+        );
+        assert!(
+            politica.record(&app, "camera", Decision::Denied, false),
+            "de Allowed a Denied es un cambio real"
+        );
+        assert!(
+            politica.record(&app, "camera", Decision::Allowed, false),
+            "y de vuelta también"
+        );
+    }
+
+    /// Refrescar campos descriptivos (nombre, `asks`) no mueve el veredicto: no es
+    /// un cambio aunque el registro cambie en disco.
+    #[test]
+    fn record_con_el_mismo_valor_no_es_cambio_aunque_cambien_nombre_y_asks() {
+        let mut politica = UserPolicy::default();
+        let mut app = application("/usr/bin/vasak-mail");
+        assert!(politica.record(&app, "camera", Decision::Allowed, false));
+
+        app.display_name = "Otro nombre".into();
+        assert!(
+            !politica.record(&app, "camera", Decision::Allowed, true),
+            "mismo veredicto, sólo cambian el nombre y `asks`"
+        );
+    }
 }

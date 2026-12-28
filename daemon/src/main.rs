@@ -5196,4 +5196,126 @@ mod tests_reask {
             .expect("el aviso lleva el uid del llamante y el recurso");
         assert!(guardar < avisar, "el aviso corre antes de persistir");
     }
+
+    /// Recorta el cuerpo de un método del servicio (hasta su llave de cierre) con
+    /// sólo el código: las líneas de comentario no cuentan.
+    fn cuerpo_de(firma: &str) -> String {
+        let completa = include_str!("main.rs");
+        let fuente = completa.split("mod tests_reask").next().unwrap();
+        let inicio = fuente.find(firma).unwrap_or_else(|| panic!("{firma}"));
+        let cuerpo = &fuente[inicio..];
+        let fin = cuerpo
+            .find(
+                "
+    }
+",
+            )
+            .unwrap_or_else(|| panic!("fin de {firma}"));
+        cuerpo[..fin]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `guardar_red` (el cuerpo de la rama de red de `SetPermission`) devuelve si la
+    /// decisión cambió: la primera vez sí (`Unknown` -> cortado), repetirla no, y
+    /// fijar un valor distinto vuelve a ser cambio. Es lo que gobierna el aviso.
+    #[tokio::test]
+    async fn guardar_red_informa_cambio_solo_cuando_la_decision_se_mueve() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/home/x/c.AppImage";
+
+        assert!(service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap());
+        assert!(
+            !service
+                .guardar_red(1000, binary.into(), false)
+                .await
+                .unwrap(),
+            "repetir el mismo valor no es un cambio"
+        );
+        assert!(
+            service
+                .guardar_red(1000, binary.into(), true)
+                .await
+                .unwrap(),
+            "un valor distinto es un cambio real"
+        );
+    }
+
+    /// Gatear la señal no gatea el trabajo: aunque la decisión no cambie,
+    /// `guardar_red` resincroniza el cortafuegos. Se desincroniza el conjunto a
+    /// mano y se repite el mismo valor: la repetición lo tiene que reparar.
+    #[tokio::test]
+    async fn guardar_red_repetido_igual_resincroniza_el_cortafuegos() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/home/x/d.AppImage";
+
+        service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        assert!(firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+
+        // Desincroniza el conjunto vivo sin tocar la política guardada.
+        service.sincronizar_red(1000, binary.into(), false).await;
+        assert!(!firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+
+        let cambio = service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        assert!(!cambio, "la decisión guardada no cambió");
+        assert!(
+            firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+            "aunque no haya aviso, la resincronización corre igual"
+        );
+    }
+
+    /// `SetPermission` no tiene bus en las pruebas, así que se vigila en la fuente
+    /// que cada `avisar_cambio` quede bajo `if cambió` y que la reconciliación de
+    /// AppArmor y el sync de red NO queden bajo ese gate: sólo la señal se gatea.
+    #[test]
+    fn set_permission_avisa_solo_si_cambio_y_reconcilia_siempre() {
+        let cuerpo = cuerpo_de("async fn set_permission(");
+        assert_eq!(cuerpo.matches("Self::avisar_cambio(").count(), 1);
+        let gate = cuerpo
+            .find("if cambió {")
+            .expect("el aviso tiene que ir bajo `if cambió`");
+        let aviso = cuerpo.find("Self::avisar_cambio(").unwrap();
+        assert!(gate < aviso, "avisar_cambio corre fuera del gate `cambió`");
+        // El gate es lo último antes de devolver: nada de trabajo cae dentro.
+        let tras_gate = &cuerpo[gate..];
+        assert!(!tras_gate.contains("reconciliar_excepcion"));
+        assert!(!tras_gate.contains("guardar_red"));
+        // Y la reconciliación sigue incondicional: vive antes, en la rama.
+        assert!(cuerpo[..gate].contains("self.reconciliar_excepcion("));
+        assert!(cuerpo[..gate].contains("self.guardar_red("));
+        // La política se registra y el veredicto sale de `record`/`guardar_red`.
+        assert!(cuerpo.contains("let cambió = policy.record("));
+    }
+
+    /// `RecordPortalDecision` emite sólo si `record` dijo que el veredicto cambió, y
+    /// guarda siempre.
+    #[test]
+    fn la_decision_del_portal_avisa_solo_si_cambio_y_guarda_siempre() {
+        let cuerpo = cuerpo_de("async fn record_portal_decision(");
+        let gate = cuerpo
+            .find("if cambió {")
+            .expect("el aviso tiene que ir bajo `if cambió`");
+        let aviso = cuerpo.find("Self::avisar_cambio(").expect("aviso");
+        let guardar = cuerpo.find(".save(caller.uid").expect("guardado");
+        assert_eq!(cuerpo.matches("Self::avisar_cambio(").count(), 1);
+        assert!(
+            guardar < gate,
+            "guardar tiene que correr siempre, antes del gate"
+        );
+        assert!(gate < aviso, "avisar_cambio corre fuera del gate `cambió`");
+        assert!(cuerpo.contains("let cambió = policy.record("));
+    }
 }
