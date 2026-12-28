@@ -672,7 +672,7 @@ impl PermissionService {
 
                 // `true`: llegó acá porque el programa preguntó, así que va a
                 // respetar lo que se conteste aunque ningún perfil lo limite.
-                policy.record(
+                let cambió = policy.record(
                     &application,
                     resource_id,
                     Decision::from_answer(answer),
@@ -682,14 +682,17 @@ impl PermissionService {
                     .save(subject.uid, &policy)
                     .map_err(FdoError::Failed)?;
 
-                // La respuesta recién dada lleva el recurso de `Unknown` a
-                // `Allowed`/`Denied`: es un cambio persistido, así que se avisa en
-                // vivo igual que `set_permission` (ver `avisar_cambio`). Es la
-                // única rama de `decide` que CAMBIA la decisión: la de arriba
-                // (`actual != Unknown`) sólo marca que el programa pregunta sin
-                // tocar el veredicto ya guardado por quien lo fijó —que ya avisó—,
-                // y la de generación rancia no guarda nada.
-                Self::avisar_cambio(connection, subject.uid, resource_id, &Ok(())).await;
+                // La respuesta persistida suele llevar el recurso de `Unknown` a
+                // `Allowed`/`Denied` —un cambio—, y entonces se avisa en vivo igual
+                // que `set_permission` (ver `avisar_cambio`). Pero esta rama también
+                // se alcanza con un bloqueo OBSERVADO previo (la guarda de arriba no
+                // lo deja superseder) y una respuesta que no mueve el veredicto
+                // efectivo —Denied observado y la persona elige Deny—: ahí `record`
+                // devuelve `false` y no se avisa, igual que los demás caminos, para
+                // no emitir sobre un cambio que no ocurrió.
+                if cambió {
+                    Self::avisar_cambio(connection, subject.uid, resource_id, &Ok(())).await;
+                }
 
                 Decision::from_answer(answer)
             }
@@ -5136,6 +5139,90 @@ mod tests_reask {
         assert_eq!(
             senales_de_decide("second-screen").await,
             vec![(uid, "second-screen".to_string())]
+        );
+    }
+
+    /// Agente falso que, mientras el diálogo está abierto, deja anotado un bloqueo
+    /// OBSERVADO (el audit vio al programa bloqueado) y contesta `false`: la
+    /// persona elige Deny, lo mismo que el bloqueo.
+    struct AgenteQueNiegaConBloqueoObservado {
+        store: PolicyStore,
+        uid: u32,
+        aplicacion: Application,
+        recurso: &'static str,
+    }
+
+    #[zbus::interface(name = "ar.net.vasak.os.PermissionAgent")]
+    impl AgenteQueNiegaConBloqueoObservado {
+        async fn request_permission(&self, _payload: &str) -> bool {
+            let mut politica = self.store.load(self.uid).unwrap();
+            politica.record_observed_block(&self.aplicacion, self.recurso);
+            self.store.save(self.uid, &politica).unwrap();
+            false
+        }
+    }
+
+    /// Un Deny sobre un bloqueo observado de antes no mueve el veredicto efectivo
+    /// (`Denied` → `Denied`): `decide` no tiene que avisar nada, y la decisión
+    /// queda `Denied`. El caso `Unknown` → decidido lo cubre
+    /// `contestar_un_dialogo_emite_permission_changed`.
+    #[tokio::test]
+    async fn negar_sobre_un_bloqueo_observado_no_emite_permission_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = unsafe { libc::getuid() };
+        let subject = PinnedCaller::capture(std::process::id(), uid).unwrap();
+        let agente = AgenteQueNiegaConBloqueoObservado {
+            store: PolicyStore::at(dir.path().to_path_buf()),
+            uid,
+            aplicacion: subject.describe(),
+            recurso: "camera",
+        };
+
+        let (lado_servicio, lado_agente) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let (servidor, conexion) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(lado_agente)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .serve_at("/agente", agente)
+                .unwrap()
+                .build(),
+            zbus::connection::Builder::unix_stream(lado_servicio)
+                .p2p()
+                .build(),
+        )
+        .unwrap();
+        service
+            .agents
+            .lock()
+            .await
+            .register(
+                uid,
+                vasak_permissions_protocol::AGENT_BINARY,
+                ":1.99".into(),
+                "/agente".into(),
+            )
+            .unwrap();
+
+        let flujo = zbus::MessageStream::from(&servidor);
+        let permitido = service
+            .decide(&conexion, &subject, "camera", String::new())
+            .await
+            .unwrap();
+        assert!(!permitido, "la persona contestó que no");
+        let vistas = senales_en(flujo, &conexion).await;
+        drop(servidor);
+
+        let politica = service.store.load(uid).unwrap();
+        assert_eq!(
+            politica.decision(&subject.binary_path(), "camera"),
+            Decision::Denied
+        );
+        assert!(
+            vistas.is_empty(),
+            "se emitió PermissionChanged sin que el veredicto cambiara: {vistas:?}"
         );
     }
 
