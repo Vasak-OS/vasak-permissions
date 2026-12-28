@@ -342,19 +342,22 @@ fn sole_requester_allows(binary_path: &str, resource_id: &str) -> Option<bool> {
         .iter()
         .find(|(resource, _)| *resource == resource_id)?;
 
-    if *requester == binary_path {
-        return Some(true);
-    }
-
     #[cfg(debug_assertions)]
-    if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_some()
-        && std::path::Path::new(requester).file_name()
-            == std::path::Path::new(binary_path).file_name()
-    {
-        return Some(true);
-    }
+    let match_by_name = std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_some();
+    #[cfg(not(debug_assertions))]
+    let match_by_name = false;
 
-    Some(false)
+    Some(is_sole_requester(requester, binary_path, match_by_name))
+}
+
+/// La comparación pura de [`sole_requester_allows`]: ruta exacta y, sólo si
+/// `match_by_name`, también por nombre de archivo. Separada para poder probar
+/// el límite sin depender del entorno global del proceso.
+fn is_sole_requester(requester: &str, binary_path: &str, match_by_name: bool) -> bool {
+    requester == binary_path
+        || (match_by_name
+            && std::path::Path::new(requester).file_name()
+                == std::path::Path::new(binary_path).file_name())
 }
 
 /// Si `binary_path` puede llegar a pedir `resource_id`.
@@ -1599,6 +1602,47 @@ mod enforcement_tests {
             "el caso exige un binario sin alcance"
         );
         assert!(!may_request(caller, "input"));
+    }
+
+    /// El ataque principal: un binario que se llama `vasak-connect` pero vive en
+    /// otra carpeta. En release el límite es la ruta exacta, así que no puede
+    /// pedir `input`. Se prueba la comparación pura con el emparejamiento por
+    /// nombre apagado (lo que es en release), sin tocar el entorno global.
+    #[test]
+    fn un_vasak_connect_falso_fuera_de_usr_bin_no_es_el_requester_de_input() {
+        for falso in [
+            "/tmp/vasak-connect",
+            "/home/x/vasak-connect",
+            "/usr/local/bin/vasak-connect",
+        ] {
+            assert!(
+                !is_sole_requester("/usr/bin/vasak-connect", falso, false),
+                "{falso} no debe pasar por el nombre"
+            );
+        }
+        assert!(is_sole_requester(
+            "/usr/bin/vasak-connect",
+            "/usr/bin/vasak-connect",
+            false
+        ));
+        // Sólo la variante de depuración empareja por nombre.
+        assert!(is_sole_requester(
+            "/usr/bin/vasak-connect",
+            "/tmp/vasak-connect",
+            true
+        ));
+    }
+
+    /// La misma frontera de punta a punta por `may_request`: sólo corre si el
+    /// entorno global de pruebas no está seteado (en release el emparejamiento
+    /// por nombre ni existe).
+    #[test]
+    fn may_request_niega_input_a_un_vasak_connect_falso() {
+        if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_some() {
+            return;
+        }
+        assert!(!may_request("/tmp/vasak-connect", "input"));
+        assert!(!may_request("/home/x/vasak-connect", "input"));
     }
 
     /// La tabla de requester único no sobre-restringe: el mismo binario sin
