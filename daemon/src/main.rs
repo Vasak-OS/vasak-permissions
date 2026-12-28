@@ -399,6 +399,33 @@ impl PermissionService {
         });
     }
 
+    /// El cuerpo de `QueryPermission`, sin D-Bus: lectura pura de lo ya decidido
+    /// para `(uid, ejecutable, recurso)`. No abre diálogo, no anota ni audita, y
+    /// no toca `generations` ni `write_lock`. Aparte del método para poder
+    /// probar esa ausencia de efectos sin un bus.
+    fn read_own_decision(
+        &self,
+        uid: u32,
+        binary_path: &str,
+        resource_id: &str,
+    ) -> zbus::fdo::Result<String> {
+        check_resource(resource_id, binary_path)?;
+
+        // Fuera del alcance declarado no hay nada que leer: es «no», igual que
+        // en `decide` y `query_permission_for`, y por el mismo motivo.
+        if !vasak_permissions_protocol::may_request(binary_path, resource_id) {
+            return Ok(Decision::Denied.as_id().to_string());
+        }
+
+        let stored = self
+            .store
+            .load(uid)
+            .map_err(FdoError::Failed)?
+            .decision(binary_path, resource_id);
+
+        Ok(stored.as_id().to_string())
+    }
+
     /// Lo que se usa al bloquear el mapa de generaciones: recupera un lock
     /// envenenado en vez de propagar el pánico, porque las secciones críticas son
     /// brevísimas y no deberían poder envenenarlo.
@@ -1160,6 +1187,21 @@ impl PermissionService {
 
         check_resource(&resource_id, &subject.binary_path())?;
 
+        // Un recurso acotado a un único consumidor —hoy `input`— sólo lo lee su
+        // requester directo por `QueryPermission` (vasak-connect, decisión #4),
+        // nunca por delegación, igual que `check_permission_for` lo niega en la
+        // vía que pregunta. Si se admitiera acá, un delegado admitido del mismo
+        // uid podría consultar el `input` del requester real estando `Unknown`:
+        // la rama de abajo llamaría `anotar_y_avisar`, que graba un bloqueo
+        // observado (Denied) sobre el sujeto, y ese bloqueo después corta el
+        // diálogo de consentimiento real del requester —lo honra `decide`—,
+        // dejándolo sin poder decidir. Se niega sin leer ni anotar.
+        if vasak_permissions_protocol::is_sole_requester_resource(&resource_id) {
+            return Err(FdoError::AccessDenied(format!(
+                "'{resource_id}' sólo lo lee su consumidor directo, no por delegación"
+            )));
+        }
+
         // Fuera del alcance declarado no hay nada que leer: es «no», igual que
         // en `decide`, y por el mismo motivo — que el gestor de archivos pida
         // el correo es un fallo o un ataque, no una decisión pendiente.
@@ -1179,6 +1221,45 @@ impl PermissionService {
         }
 
         Ok(stored.as_id().to_string())
+    }
+
+    /// Lo que ya se decidió para el **propio** llamante, **sin preguntar y sin
+    /// efectos**.
+    ///
+    /// Es la variante de lectura pura de `CheckPermission`: misma lógica de
+    /// lectura, pero sin diálogo, sin auditoría y sin tocar estado. La usa
+    /// `vasak-connect` para re-consultar el permiso maestro `input` al rehacer su
+    /// chequeo del KVM: abrir un diálogo o dejar rastro en la auditoría por cada
+    /// re-chequeo sería ruido, y la decisión real ya se tomó —y se auditó— por
+    /// `CheckPermission`. Acá sólo se relee.
+    ///
+    /// A diferencia de `QueryPermissionFor`, no es para delegados: la identidad
+    /// sale de la **conexión** (el ejecutable detrás del pid del llamante), no de
+    /// un parámetro, así que una aplicación sólo puede consultar **por sí misma**.
+    /// Y a diferencia de aquél, un `unknown` no se anota ni se avisa: esto no hace
+    /// cumplir nada, sólo lee, así que no deja constancia de un bloqueo que nadie
+    /// provocó —no escribe `observed_block`, no audita, no toca el mapa de
+    /// generaciones ni el `write_lock`—.
+    ///
+    /// Devuelve `allowed`, `denied` o `unknown`. `unknown` no es «permitido»:
+    /// quien llame tiene que tratarlo como negado, igual que en
+    /// `QueryPermissionFor`.
+    async fn query_permission(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        resource_id: String,
+    ) -> zbus::fdo::Result<String> {
+        // La identidad del LLAMANTE directo, no un sujeto delegado: una lectura
+        // pura por sí mismo no necesita —ni debe pasar por— el gate de delegados.
+        //
+        // Invariante: este método es sólo `caller_of` + delegar, nada en el medio.
+        // Toda la lógica —y la garantía de «no deja rastro»— vive en
+        // `read_own_decision`, que es lo que cubren las pruebas. Agregar acá un
+        // efecto (auditar, `observed_block`, escribir el almacén) rompería esa
+        // garantía sin que ninguna prueba de comportamiento lo cace: no se hace.
+        let caller = caller_of(connection, &header).await?;
+        self.read_own_decision(caller.uid, &caller.binary_path(), &resource_id)
     }
 
     /// Everything decided for the calling user, as JSON, for the settings
@@ -2501,6 +2582,36 @@ mod tests_interfaz {
     fn salidas(bloque: &str) -> Vec<String> {
         argumentos(bloque, "out")
     }
+
+    /// `QueryPermission` existe y se llama como `vasak-connect` cree.
+    ///
+    /// Lo llama por su nombre en una cadena un proceso que se compila por
+    /// separado, así que un renombre de este lado compila perfecto y lo deja
+    /// llamando a un método que no existe.
+    #[test]
+    fn la_lectura_del_permiso_propio_se_llama_como_los_consumidores_creen() {
+        let xml = introspeccion();
+        let metodo = vasak_permissions_protocol::QUERY_PERMISSION_METHOD;
+
+        assert!(
+            xml.contains(&format!(r#"<method name="{metodo}">"#)),
+            "la interfaz no exporta {metodo}:\n{xml}"
+        );
+    }
+
+    /// Con un solo argumento —el recurso— y una cadena de vuelta. Sin pid ni
+    /// arranque: la identidad sale de la conexión, así que nadie puede leer por
+    /// otro proceso por acá (para eso está `QueryPermissionFor`). Y la salida es
+    /// una cadena y no un booleano, para no perder la diferencia entre `denied`
+    /// y `unknown`.
+    #[test]
+    fn la_lectura_del_permiso_propio_tiene_la_firma_de_un_recurso_y_una_cadena() {
+        let xml = introspeccion();
+        let bloque = bloque_del_metodo(&xml, vasak_permissions_protocol::QUERY_PERMISSION_METHOD);
+
+        assert_eq!(entradas(&bloque), vec!["s"], "{bloque}");
+        assert_eq!(salidas(&bloque), vec!["s"], "{bloque}");
+    }
 }
 
 #[cfg(test)]
@@ -2559,6 +2670,210 @@ mod tests_reask {
         let mut policy = service.store.load(uid).unwrap();
         policy.record(&app(binary), resource, d, true);
         service.store.save(uid, &policy).unwrap();
+    }
+
+    // ── QueryPermission: lectura pura del permiso propio ────────────────────
+
+    const CONNECT: &str = "/usr/bin/vasak-connect";
+
+    fn read(service: &PermissionService, binary: &str, resource: &str) -> String {
+        service
+            .read_own_decision(1000, binary, resource)
+            .expect("la lectura tiene que contestar")
+    }
+
+    /// Cada decisión guardada vuelve con su cadena, y lo que nunca se decidió es
+    /// `unknown` —no `denied`—: quien llama lo trata como negado, pero la pantalla
+    /// de Privacidad y seguridad los muestra distinto.
+    #[test]
+    fn la_lectura_devuelve_lo_decidido_y_unknown_si_nunca_se_decidio() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
+        con_decision(&service, 1000, CONNECT, "microphone", Decision::Denied);
+
+        assert_eq!(read(&service, CONNECT, "camera"), "allowed");
+        assert_eq!(read(&service, CONNECT, "microphone"), "denied");
+        assert_eq!(read(&service, CONNECT, "network"), "unknown");
+    }
+
+    /// `input` lo puede pedir sólo `vasak-connect`: con una decisión `allowed`
+    /// guardada, la lectura devuelve `allowed`.
+    #[test]
+    fn la_lectura_de_input_devuelve_allowed_para_vasak_connect_si_lo_permitio() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        con_decision(&service, 1000, CONNECT, "input", Decision::Allowed);
+
+        assert_eq!(read(&service, CONNECT, "input"), "allowed");
+    }
+
+    /// La decisión se lee del usuario y del ejecutable del llamante, no de otros.
+    #[test]
+    fn la_lectura_no_mezcla_usuarios_ni_ejecutables() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
+
+        assert_eq!(
+            service.read_own_decision(1001, CONNECT, "camera").unwrap(),
+            "unknown",
+            "otro usuario no hereda la decisión"
+        );
+        assert_eq!(
+            read(&service, "/usr/bin/otra-app", "camera"),
+            "unknown",
+            "otro ejecutable no hereda la decisión"
+        );
+    }
+
+    /// Un recurso que el servicio no sabe hacer cumplir se rechaza, igual que en
+    /// `CheckPermission`: no se contesta `unknown` a algo que nunca se va a decidir.
+    #[test]
+    fn la_lectura_rechaza_un_recurso_desconocido() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+
+        assert!(service
+            .read_own_decision(1000, CONNECT, "no-existe")
+            .is_err());
+    }
+
+    /// Fuera del alcance declarado del llamante la respuesta es `denied`, aunque
+    /// haya una decisión `Allowed` guardada a mano: el alcance manda.
+    #[test]
+    fn la_lectura_fuera_del_alcance_del_llamante_es_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        // El gestor de archivos sólo puede pedir `account.drive`.
+        let fm = "/usr/bin/vasak-file-manager";
+        assert!(!vasak_permissions_protocol::may_request(fm, "camera"));
+        con_decision(&service, 1000, fm, "camera", Decision::Allowed);
+
+        assert_eq!(read(&service, fm, "camera"), "denied");
+        // `input` sólo lo puede pedir vasak-connect.
+        assert_eq!(read(&service, "/usr/bin/otra-app", "input"), "denied");
+    }
+
+    /// EL CENTRAL: el poll no audita. Un `unknown` es justo donde el camino que
+    /// audita (`audit::registrar_el_intento`, que usa el chequeo de permisos)
+    /// deja rastro —anota un bloqueo observado y la aplicación pasa a figurar en
+    /// Privacidad y seguridad—; esta prueba compara `read_own_decision` contra
+    /// ese camino, no contra `query_permission_for`; `vasak-connect` re-consulta en cada chequeo del KVM y no puede
+    /// llenar la auditoría de bloqueos que nadie provocó.
+    #[tokio::test]
+    async fn el_poll_de_un_unknown_no_deja_rastro_pero_registrar_el_intento_si() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+
+        for _ in 0..5 {
+            assert_eq!(read(&service, CONNECT, "camera"), "unknown");
+        }
+        let policy = service.store.load(1000).unwrap();
+        assert!(
+            !policy.is_observed_block(CONNECT, "camera"),
+            "el poll anotó un bloqueo observado"
+        );
+        assert_eq!(policy.decision(CONNECT, "camera"), Decision::Unknown);
+        assert!(
+            policy.entries().is_empty(),
+            "el poll dejó la aplicación anotada: {:?}",
+            policy.entries()
+        );
+
+        // Contraste, con el mismo almacén: lo que hace `registrar_el_intento` ante
+        // un `unknown` sí deja rastro. Si esto no dejara nada, la ausencia de arriba no
+        // probaría nada.
+        crate::audit::registrar_el_intento(
+            &service.store,
+            &service.write_lock,
+            1000,
+            &app(CONNECT),
+            "camera",
+        )
+        .await;
+        let policy = service.store.load(1000).unwrap();
+        assert!(policy.is_observed_block(CONNECT, "camera"));
+        assert!(!policy.entries().is_empty());
+    }
+
+    /// Un poll no escribe nada en disco: el almacén queda byte a byte igual, con
+    /// decisiones de por medio.
+    #[test]
+    fn el_poll_no_escribe_en_el_almacen() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
+        let photo = |d: &std::path::Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name(), std::fs::read(e.path()).ok())
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let before = photo(dir.path());
+
+        for r in ["camera", "microphone", "network"] {
+            read(&service, CONNECT, r);
+        }
+
+        assert_eq!(photo(dir.path()), before);
+    }
+
+    /// No arrastra H1 (#133): el poll no toca el mapa de generaciones. Una
+    /// generación subida por un reset sigue igual, un `decide` en vuelo conserva su
+    /// referencia pendiente, y no se crea ninguna entrada nueva por pollear.
+    /// (La carrera de H1 en sí —un diálogo abierto contra un reset— no se prueba
+    /// acá porque `QueryPermission` no abre diálogo ni toma el `write_lock`: esa
+    /// parte la cubren las pruebas de `decide`.)
+    #[test]
+    fn el_poll_no_toca_las_generaciones_ni_las_referencias_pendientes() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let guard = service.capturar_generacion(1000, CONNECT, "camera");
+        service.bump_generacion(1000, CONNECT, "camera");
+        assert_eq!(service.generacion_actual(1000, CONNECT, "camera"), 1);
+
+        for _ in 0..10 {
+            read(&service, CONNECT, "camera");
+            read(&service, CONNECT, "microphone");
+        }
+
+        assert_eq!(service.generacion_actual(1000, CONNECT, "camera"), 1);
+        assert_eq!(service.generacion_actual(1000, CONNECT, "microphone"), 0);
+        {
+            let gens = service.generations.lock().unwrap();
+            assert_eq!(gens.len(), 1, "el poll creó entradas de generación");
+            let state = gens
+                .get(&(1000, CONNECT.to_string(), "camera".to_string()))
+                .unwrap();
+            assert_eq!((state.valor, state.pendientes), (1, 1));
+        }
+        drop(guard);
+        assert_eq!(service.generations.lock().unwrap().len(), 0);
+    }
+
+    /// El poll tampoco espera el `write_lock`: con una escritura de Configuración
+    /// retenida, la lectura contesta igual. Lo que no se bloquea no puede quedar
+    /// detrás de `apparmor_parser`.
+    #[tokio::test]
+    async fn el_poll_contesta_con_el_write_lock_retenido() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
+        let _held = service.write_lock.lock().await;
+
+        let r = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            read(&service, CONNECT, "camera")
+        })
+        .await
+        .expect("la lectura esperó el write_lock");
+
+        assert_eq!(r, "allowed");
     }
 
     /// (a) Tras un «denegado» recordado, el re-pedido deja el recurso en
@@ -3994,6 +4309,171 @@ mod tests_reask {
             texto.contains("org.freedesktop.DBus.Error.AccessDenied"),
             "un delegado pudo originar el consentimiento de `input` por \
              delegación (se esperaba AccessDenied):\n{texto}"
+        );
+    }
+
+    const NOMBRE_DE_LA_PRUEBA_DE_CONSULTA_DELEGADA: &str =
+        "la_consulta_delegada_de_input_se_niega_sin_anotar_un_bloqueo";
+
+    /// `QueryPermissionFor` es de sólo lectura, salvo por una rama: si lo
+    /// consultado está `Unknown`, anota un bloqueo OBSERVADO (`Denied`) sobre el
+    /// sujeto. Para `input`, un delegado admitido del mismo usuario podía así
+    /// apuntar al PID real de vasak-connect y dejarle grabado un bloqueo que
+    /// después corta su diálogo de consentimiento real (lo honra `decide`).
+    ///
+    /// Tiene que valer: la consulta delegada de `input` se niega con
+    /// `AccessDenied` y el almacén queda intacto (sin decisión ni
+    /// `observed_block`); y la de un recurso que no es de consumidor único
+    /// (`camera`) sigue contestando lo decidido. Sin la guarda, la primera
+    /// devolvía `unknown` y dejaba `input` en `Denied` observado.
+    ///
+    /// Mismo andamiaje que la prueba de `CheckPermissionFor`: bus privado de
+    /// verdad, delegado `dbus-send` copiado como `vasak-accounts` y sujeto
+    /// `sleep` copiado como `vasak-connect`, en un hijo con
+    /// `VASAK_PERMISSIONS_TEST_ROOT`.
+    #[tokio::test]
+    async fn la_consulta_delegada_de_input_se_niega_sin_anotar_un_bloqueo() {
+        use std::io::BufRead;
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let propio = module_path!().split_once("::").unwrap().1;
+            let salida = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{propio}::{NOMBRE_DE_LA_PRUEBA_DE_CONSULTA_DELEGADA}"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("VASAK_PERMISSIONS_TEST_ROOT", dir.path())
+                .output()
+                .unwrap();
+            let texto = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&salida.stdout),
+                String::from_utf8_lossy(&salida.stderr)
+            );
+            assert!(salida.status.success(), "la prueba hija falló:\n{texto}");
+            assert!(texto.contains("1 passed"), "la hija no corrió:\n{texto}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let copiar = |origen: &str, nombre: &str| {
+            let destino = dir.path().join(nombre);
+            std::fs::copy(origen, &destino).unwrap();
+            std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755)).unwrap();
+            destino
+        };
+        let delegado = copiar("/usr/bin/dbus-send", "vasak-accounts");
+        let requester = copiar("/usr/bin/sleep", "vasak-connect");
+
+        let socket = dir.path().join("bus");
+        let config = dir.path().join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>unix:path={}</listen>\
+                 <auth>EXTERNAL</auth><policy context=\"default\">\
+                 <allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                socket.display()
+            ),
+        )
+        .unwrap();
+        let mut bus = std::process::Command::new("dbus-daemon")
+            .args(["--nofork", "--print-address=1", "--config-file"])
+            .arg(&config)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("hace falta dbus-daemon");
+        let mut direccion = String::new();
+        std::io::BufReader::new(bus.stdout.take().unwrap())
+            .read_line(&mut direccion)
+            .unwrap();
+        let direccion = direccion.trim().to_string();
+
+        let mut sujeto = std::process::Command::new(&requester)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = sujeto.id();
+        let inicio = polkit::start_time_of(pid).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let binario = requester.to_string_lossy().to_string();
+
+        // `camera` ya decidida; `input` sin decidir (no figura en el almacén).
+        let servicio = servicio_con_almacen(&dir);
+        con_decision(&servicio, uid, &binario, "camera", Decision::Allowed);
+        let almacen = PolicyStore::at(dir.path().to_path_buf());
+
+        let _conexion = zbus::connection::Builder::address(direccion.as_str())
+            .unwrap()
+            .name(vasak_permissions_protocol::SERVICE_NAME)
+            .unwrap()
+            .serve_at(vasak_permissions_protocol::SERVICE_PATH, servicio)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let consultar = |recurso: &'static str| {
+            let mut orden = tokio::process::Command::new(&delegado);
+            orden
+                .env("DBUS_SESSION_BUS_ADDRESS", &direccion)
+                .arg("--session")
+                .arg("--print-reply")
+                .arg(format!(
+                    "--dest={}",
+                    vasak_permissions_protocol::SERVICE_NAME
+                ))
+                .arg(vasak_permissions_protocol::SERVICE_PATH)
+                .arg(format!(
+                    "{}.QueryPermissionFor",
+                    vasak_permissions_protocol::SERVICE_INTERFACE
+                ))
+                .arg(format!("uint32:{pid}"))
+                .arg(format!("uint64:{inicio}"))
+                .arg(format!("string:{recurso}"));
+            async move {
+                let salida = orden.output().await.unwrap();
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&salida.stdout),
+                    String::from_utf8_lossy(&salida.stderr)
+                )
+            }
+        };
+
+        let sobre_input = consultar("input").await;
+        let sobre_camera = consultar("camera").await;
+
+        let _ = sujeto.kill();
+        let _ = sujeto.wait();
+        let _ = bus.kill();
+        let _ = bus.wait();
+
+        assert!(
+            sobre_input.contains("org.freedesktop.DBus.Error.AccessDenied"),
+            "la consulta delegada de `input` debía negarse con AccessDenied:\n{sobre_input}"
+        );
+        let politica = almacen.load(uid).unwrap();
+        assert_eq!(
+            politica.decision(&binario, "input"),
+            Decision::Unknown,
+            "la consulta delegada dejó una decisión grabada para `input`"
+        );
+        assert!(
+            !politica.is_observed_block(&binario, "input"),
+            "la consulta delegada anotó un bloqueo observado sobre `input` del sujeto"
+        );
+
+        // No se sobre-rechaza: un recurso que no es de consumidor único sigue
+        // contestando lo decidido.
+        assert!(
+            sobre_camera.contains("string \"allowed\""),
+            "la consulta delegada de `camera` debía seguir contestando `allowed`:\n{sobre_camera}"
         );
     }
 }
