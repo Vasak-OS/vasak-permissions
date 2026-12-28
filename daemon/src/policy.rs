@@ -74,13 +74,22 @@ impl UserPolicy {
     /// un detalle contable — decide si la pantalla puede ofrecer cambiarla,
     /// porque un programa que pregunta respeta la respuesta aunque ningún
     /// perfil lo limite.
+    ///
+    /// Devuelve si la **decisión efectiva** de este recurso cambió: el veredicto
+    /// que leería [`Self::decision`] (y con él `CheckPermission`) antes vs.
+    /// después. Un recurso sin decisión previa vale `Unknown`, así que anotar la
+    /// primera decisión cuenta como cambio. Re-anotar el mismo `Decision` no
+    /// cambia nada aunque se refresquen `display_name`, `provenance` o `asks`:
+    /// esos campos no alteran el veredicto. Sirve para que el llamante avise en
+    /// vivo (`PermissionChanged`) sólo cuando hay algo que refrescar; quien no lo
+    /// use puede ignorarlo.
     pub fn record(
         &mut self,
         application: &Application,
         resource_id: &str,
         decision: Decision,
         pregunto: bool,
-    ) {
+    ) -> bool {
         let entry = self
             .applications
             .entry(application.binary_path.clone())
@@ -100,10 +109,13 @@ impl UserPolicy {
         // se le fije la decisión desde la pantalla no lo convierte en otra cosa.
         entry.asks = entry.asks || pregunto;
 
-        entry.decisions.insert(resource_id.to_string(), decision);
+        let previa = entry.decisions.insert(resource_id.to_string(), decision);
         // Una decisión explícita —diálogo o Configuración— supersede cualquier bloqueo
         // observado previo: deja de ser procedencia observada.
         entry.observed_blocks.remove(resource_id);
+
+        // El veredicto efectivo previo: sin decisión guardada era `Unknown`.
+        previa.unwrap_or(Decision::Unknown) != decision
     }
 
     /// Anota un bloqueo OBSERVADO por el audit: `Denied` + marca de procedencia observada.
@@ -208,6 +220,25 @@ impl UserPolicy {
             self.applications.remove(binary_path);
         }
         removed
+    }
+
+    /// Los recursos de un programa que tienen una decisión **tomada** —ni ausente
+    /// ni `Unknown`—. Es lo que un olvido del programa va a devolver a `Unknown`, y
+    /// por lo tanto de lo que hay que avisar en vivo con `PermissionChanged` (#4):
+    /// un consumidor que cacheaba la concesión —`vasak-connect` con `input`, p.ej.—
+    /// tiene que enterarse de la revocación. Se mira ANTES de [`Self::forget`], que
+    /// borra el programa entero. Devuelve los `resource_id` tal como se guardaron.
+    pub fn decided_resources(&self, binary_path: &str) -> Vec<String> {
+        self.applications
+            .get(binary_path)
+            .map(|app| {
+                app.decisions
+                    .iter()
+                    .filter(|(_, decision)| **decision != Decision::Unknown)
+                    .map(|(resource_id, _)| resource_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Lo que la pantalla muestra.
@@ -1297,5 +1328,46 @@ mod tests {
 
         assert!(politica.forget(&key));
         assert_eq!(politica.decision(&key, "screen-capture"), Decision::Unknown);
+    }
+
+    /// La primera decisión de un recurso (viene de `Unknown`) cuenta como cambio,
+    /// repetirla no, y pasar a otro valor vuelve a contar: es lo que gobierna si
+    /// `PermissionChanged` se emite.
+    #[test]
+    fn record_avisa_cambio_solo_cuando_el_veredicto_efectivo_se_mueve() {
+        let app = application("/usr/bin/vasak-mail");
+        let mut politica = UserPolicy::default();
+
+        assert!(
+            politica.record(&app, "camera", Decision::Allowed, false),
+            "de Unknown a Allowed es un cambio"
+        );
+        assert!(
+            !politica.record(&app, "camera", Decision::Allowed, false),
+            "repetir el mismo valor no cambia el veredicto"
+        );
+        assert!(
+            politica.record(&app, "camera", Decision::Denied, false),
+            "de Allowed a Denied es un cambio real"
+        );
+        assert!(
+            politica.record(&app, "camera", Decision::Allowed, false),
+            "y de vuelta también"
+        );
+    }
+
+    /// Refrescar campos descriptivos (nombre, `asks`) no mueve el veredicto: no es
+    /// un cambio aunque el registro cambie en disco.
+    #[test]
+    fn record_con_el_mismo_valor_no_es_cambio_aunque_cambien_nombre_y_asks() {
+        let mut politica = UserPolicy::default();
+        let mut app = application("/usr/bin/vasak-mail");
+        assert!(politica.record(&app, "camera", Decision::Allowed, false));
+
+        app.display_name = "Otro nombre".into();
+        assert!(
+            !politica.record(&app, "camera", Decision::Allowed, true),
+            "mismo veredicto, sólo cambian el nombre y `asks`"
+        );
     }
 }
