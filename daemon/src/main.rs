@@ -844,9 +844,17 @@ impl PermissionService {
                 false,
             );
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
+            // El conjunto de red cortada se actualiza DENTRO de la misma sección
+            // crítica que el `save`, no después: así la decisión persistida y el
+            // conjunto que lee el camino caliente de `exec` quedan serializados por
+            // el `write_lock` y no pueden terminar en órdenes opuestos con dos
+            // workers en paralelo (una denegación guardada con la red abierta, #142).
+            // El barrido de pids vivos —que sólo lee el conjunto ya fijado— se hace
+            // fuera del lock, en `resincronizar_red_viva`.
+            firewall::enrolar::fijar(&self.red, uid, &binary_path, !allowed);
             cambió
         };
-        self.sincronizar_red(uid, binary_path, !allowed).await;
+        self.resincronizar_red_viva().await;
         Ok(cambió)
     }
 
@@ -1015,16 +1023,23 @@ impl PermissionService {
         Ok(union)
     }
 
-    /// Lleva el cambio del switch de red al cortafuegos: actualiza el conjunto de
-    /// red cortada (para los `exec` futuros) y resincroniza los pids vivos de ese
-    /// ejecutable (los corta o los descorta según la política nueva), para que el
-    /// switch tenga efecto sin esperar a que la aplicación se reinicie.
+    /// Resincroniza los pids vivos contra el conjunto de red cortada **ya fijado**:
+    /// barre `/proc` y corta o descorta cada proceso según lo que el conjunto dice
+    /// ahora, para que un cambio tenga efecto sin esperar a que la aplicación se
+    /// reinicie.
+    ///
+    /// Se separa a propósito de la actualización del conjunto (`enrolar::fijar`):
+    /// esa actualización se hace dentro de la sección crítica que persiste la
+    /// decisión —y queda serializada con ella (#142)—, mientras este barrido, que
+    /// sólo **lee** el conjunto, corre fuera del `write_lock`. Como relee el
+    /// conjunto vivo (no un valor capturado), dos barridos en cualquier orden
+    /// convergen al último estado fijado, así que correr fuera del lock no
+    /// reintroduce la carrera.
     ///
     /// El barrido de `/proc` corre en `spawn_blocking`: lee cientos de entradas y
     /// no debe bloquear el runtime. Si el cortafuegos no se cargó, `resincronizar`
     /// no hace nada (el enforcer compartido está en `None`).
-    async fn sincronizar_red(&self, uid: u32, binary_path: String, cortado: bool) {
-        firewall::enrolar::fijar(&self.red, uid, &binary_path, cortado);
+    async fn resincronizar_red_viva(&self) {
         let ctx = self.contexto_cortafuegos();
         if let Err(e) =
             tokio::task::spawn_blocking(move || firewall::enrolar::resincronizar(&ctx)).await
@@ -1116,87 +1131,110 @@ impl PermissionService {
         uid: u32,
         binary_path: &str,
     ) -> zbus::fdo::Result<()> {
-        let _guard = self.write_lock.lock().await;
-        // Olvidar el programa entero también es un reset (#133): sube la
-        // generación de todos sus recursos, para que un diálogo abierto de
-        // cualquiera de ellos descarte su respuesta en vez de volver a escribirla
-        // sobre el `Unknown` que este olvido deja.
-        self.bump_generaciones_de(uid, binary_path);
-        let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
+        // Si olvidar vuelve a tocar el cortafuegos de red se decide y se fija dentro
+        // del `write_lock`, pero el barrido de pids vivos y los avisos corren después
+        // de soltarlo.
+        let estaba_cortado;
+        let cambiados;
+        let resultado;
+        {
+            let _guard = self.write_lock.lock().await;
+            // Olvidar el programa entero también es un reset (#133): sube la
+            // generación de todos sus recursos, para que un diálogo abierto de
+            // cualquiera de ellos descarte su respuesta en vez de volver a escribirla
+            // sobre el `Unknown` que este olvido deja.
+            self.bump_generaciones_de(uid, binary_path);
+            let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
 
-        // Qué recursos de hardware (cámara/micrófono/credenciales) tenía
-        // concedidos ANTES de olvidar. Son los únicos que viven en el perfil de
-        // AppArmor, así que son los que dejaron una excepción en disco. Se mira
-        // antes del `forget`, que borra las decisiones.
-        //
-        // Una identidad del portal no es una ruta de ejecutable: nunca tuvo
-        // perfil —`set_permission` la guarda antes de tocar AppArmor por la misma
-        // razón—, así que no hay nada que reconciliar y olvidar sólo borra la
-        // decisión. Saltearla acá además evita intentar leer un perfil cuyo
-        // nombre, derivado de un `app_id` largo, podría exceder `NAME_MAX` y
-        // hacer fallar el olvido sin necesidad.
-        let tenia_excepcion = if vasak_permissions_protocol::is_portal_key(binary_path) {
-            Vec::new()
-        } else {
-            excepcion::permitidos_de(&policy, binary_path)
-        };
+            // Qué recursos de hardware (cámara/micrófono/credenciales) tenía
+            // concedidos ANTES de olvidar. Son los únicos que viven en el perfil de
+            // AppArmor, así que son los que dejaron una excepción en disco. Se mira
+            // antes del `forget`, que borra las decisiones.
+            //
+            // Una identidad del portal no es una ruta de ejecutable: nunca tuvo
+            // perfil —`set_permission` la guarda antes de tocar AppArmor por la misma
+            // razón—, así que no hay nada que reconciliar y olvidar sólo borra la
+            // decisión. Saltearla acá además evita intentar leer un perfil cuyo
+            // nombre, derivado de un `app_id` largo, podría exceder `NAME_MAX` y
+            // hacer fallar el olvido sin necesidad.
+            let tenia_excepcion = if vasak_permissions_protocol::is_portal_key(binary_path) {
+                Vec::new()
+            } else {
+                excepcion::permitidos_de(&policy, binary_path)
+            };
 
-        // Los recursos que TENÍAN una decisión tomada antes de olvidar: de cada uno
-        // hay que avisar en vivo (#4), porque el olvido los devuelve a `Unknown` y
-        // un consumidor que cacheaba la concesión seguiría actuando sobre un permiso
-        // que ya no existe. Se captura ANTES del `forget`, que borra el programa
-        // entero, igual que `tenia_excepcion`. Incluye TODOS los recursos (no sólo
-        // los de hardware del perfil): también red, segunda pantalla, archivos… y,
-        // para una identidad del portal, los que haya decidido por esa vía.
-        let cambiados = policy.decided_resources(binary_path);
+            // Los recursos que TENÍAN una decisión tomada antes de olvidar: de cada
+            // uno hay que avisar en vivo (#4), porque el olvido los devuelve a
+            // `Unknown` y un consumidor que cacheaba la concesión seguiría actuando
+            // sobre un permiso que ya no existe. Se captura ANTES del `forget`, que
+            // borra el programa entero, igual que `tenia_excepcion`. Incluye TODOS los
+            // recursos (no sólo los de hardware del perfil): también red, segunda
+            // pantalla, archivos… y, para una identidad del portal, los que haya
+            // decidido por esa vía.
+            cambiados = policy.decided_resources(binary_path);
 
-        policy.forget(binary_path);
+            // ¿Había una denegación de red guardada? La red no vive en el perfil de
+            // AppArmor sino en el cortafuegos eBPF, y `reconciliar_excepcion` no lo
+            // toca: si no se retira el corte, olvidar deja la decisión en `Unknown`
+            // pero la red del programa sigue cortada (#143). Sólo `Denied` deja un
+            // corte —M0 es default-allow—, así que `Allowed`/`Unknown` no tienen nada
+            // que retirar. Se mira antes del `forget`, que borra la decisión.
+            estaba_cortado = policy.decision(binary_path, "network") == Decision::Denied;
 
-        // Olvidar deja la política en `Unknown` para todo el programa, pero el
-        // perfil de AppArmor es un archivo aparte: si había una excepción de
-        // hardware, el perfil sigue concediendo (`/dev/video*`, el micrófono, las
-        // credenciales) a nivel kernel hasta la próxima decisión explícita del
-        // mismo ejecutable (#132). Hay que retirarla acá también.
-        //
-        // Se reconcilia por el MISMO camino que una decisión de Configuración: el
-        // conjunto nuevo —`permitidos_de` tras olvidar— es vacío, así que
-        // `aplicar` borra el perfil y el general vuelve a enganchar, y
-        // `reconciliar_excepcion` deja perfil y decisión consistentes (si no se
-        // puede retirar el perfil, no se da el olvido por hecho). El `resource_id`
-        // es uno de los recursos que SÍ vivían en el perfil: le dice a
-        // `reconciliar_excepcion` que el cambio lo toca; el perfil se reconstruye
-        // desde el conjunto completo, no desde ese id.
-        //
-        // Si no tenía ninguna excepción de hardware, no hay perfil que tocar y
-        // alcanza con guardar el olvido.
-        let resultado = if let Some(recurso) = tenia_excepcion.first() {
-            let ahora = excepcion::permitidos_de(&policy, binary_path);
-            self.reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
-                .await
-        } else {
-            self.store.save(uid, &policy).map_err(FdoError::Failed)
-        };
+            policy.forget(binary_path);
 
-        // Recién con el olvido ya persistido se avisa, uno por recurso que tenía
-        // decisión. Si la persistencia falló, no se avisa de nada: `avisar_cambio`
-        // mira el `Result` y no emite sobre un cambio que no quedó en disco.
+            // Olvidar deja la política en `Unknown` para todo el programa, pero el
+            // perfil de AppArmor es un archivo aparte: si había una excepción de
+            // hardware, el perfil sigue concediendo (`/dev/video*`, el micrófono, las
+            // credenciales) a nivel kernel hasta la próxima decisión explícita del
+            // mismo ejecutable (#132). Hay que retirarla acá también.
+            //
+            // Se reconcilia por el MISMO camino que una decisión de Configuración: el
+            // conjunto nuevo —`permitidos_de` tras olvidar— es vacío, así que
+            // `aplicar` borra el perfil y el general vuelve a enganchar, y
+            // `reconciliar_excepcion` deja perfil y decisión consistentes (si no se
+            // puede retirar el perfil, no se da el olvido por hecho). El `resource_id`
+            // es uno de los recursos que SÍ vivían en el perfil: le dice a
+            // `reconciliar_excepcion` que el cambio lo toca; el perfil se reconstruye
+            // desde el conjunto completo, no desde ese id.
+            //
+            // Si no tenía ninguna excepción de hardware, no hay perfil que tocar y
+            // alcanza con guardar el olvido.
+            resultado = if let Some(recurso) = tenia_excepcion.first() {
+                let ahora = excepcion::permitidos_de(&policy, binary_path);
+                self.reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
+                    .await
+            } else {
+                self.store.save(uid, &policy).map_err(FdoError::Failed)
+            };
+
+            // Si el olvido quedó persistido y había un corte de red, se retira acá
+            // —`Unknown` no corta— DENTRO de la misma sección crítica que el save,
+            // igual que `guardar_red`, para que el conjunto no diverja de la decisión
+            // persistida bajo concurrencia (#142). El barrido de los pids vivos se
+            // hace fuera del lock. Si la persistencia falló, el corte queda intacto:
+            // no se retira el de un olvido que no llegó a darse por hecho.
+            if resultado.is_ok() && estaba_cortado {
+                firewall::enrolar::fijar(&self.red, uid, binary_path, false);
+            }
+        }
+
+        // Fuera del `write_lock`: descorta los pids vivos del programa contra el
+        // conjunto ya fijado. Sólo si había un corte que retirar (#143).
+        if resultado.is_ok() && estaba_cortado {
+            self.resincronizar_red_viva().await;
+        }
+
+        // Recién con el olvido ya persistido —y el corte de red ya reconciliado— se
+        // avisa, uno por recurso que tenía decisión. `network` se emite como los
+        // demás: antes se suprimía porque el olvido no reconciliaba el cortafuegos y
+        // el aviso era engañoso (el suscriptor veía `Unknown` con la red todavía
+        // cortada); cerrado ese gap (#143), el aviso vuelve a ser fiel y `vasak-connect`
+        // re-consulta sobre un estado ya consistente. Si la persistencia falló no se
+        // avisa de nada: `avisar_cambio` mira el `Result` y no emite sobre un cambio
+        // que no quedó en disco.
         if resultado.is_ok() {
             for recurso in &cambiados {
-                // `network` se suprime adrede en ESTE camino de olvido: olvidar el
-                // programa entero NO reconcilia el conjunto de corte del cortafuegos
-                // (acá no se llama `sincronizar_red` — gap de enforcement
-                // preexistente, fuera de alcance). Emitir `PermissionChanged` para
-                // `network` sería engañoso: el suscriptor (`vasak-connect`)
-                // re-consultaría, vería `Unknown`, pero el cortafuegos seguiría
-                // cortando hasta un reinicio o un cambio de red posterior. Se
-                // reactiva cuando ese gap se cierre en un follow-up. Los demás
-                // recursos sí quedan consistentes al olvidar —hardware ya
-                // reconciliado por `reconciliar_excepcion`, y los de consentimiento
-                // (second-screen, files, web) cuyo próximo chequeo queda en `Unknown`
-                // sin enforcement colgado—, así que se siguen emitiendo.
-                if recurso == "network" {
-                    continue;
-                }
                 Self::avisar_cambio(connection, uid, recurso, &resultado).await;
             }
         }
@@ -5046,10 +5084,13 @@ mod tests_reask {
         );
     }
 
-    /// Olvidar el programa entero NO emite `network`: ese camino no reconcilia el
-    /// cortafuegos, así que avisar sería engañoso. Los demás recursos sí avisan.
+    /// Olvidar el programa entero SÍ emite `network` (#143): el olvido ahora
+    /// reconcilia el cortafuegos, así que el aviso es fiel (el suscriptor ve
+    /// `Unknown` con la red ya descortada) y `vasak-connect` re-consulta sobre un
+    /// estado consistente. Con el `continue` que suprimía `network`, sólo llegaba
+    /// la cámara.
     #[tokio::test]
-    async fn olvidar_un_programa_no_emite_permission_changed_de_network() {
+    async fn olvidar_un_programa_emite_permission_changed_de_network() {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_parser_stub(&dir);
         let binary = "/usr/bin/vasak-connect";
@@ -5063,10 +5104,126 @@ mod tests_reask {
             .await
             .expect("olvidar tiene que salir bien");
 
+        let mut vistas = senales_en(flujo, &servicio).await;
+        vistas.sort();
+        assert_eq!(
+            vistas,
+            vec![(1000, "camera".to_string()), (1000, "network".to_string())],
+            "avisa de la cámara y también de `network`"
+        );
+    }
+
+    /// #143, funcional: olvidar un programa con la red denegada y cortada tiene
+    /// que retirar el corte, no sólo dejar la decisión en `Unknown`. Sin el fix la
+    /// política quedaba en `Unknown` pero el conjunto del cortafuegos seguía
+    /// cortando.
+    #[tokio::test]
+    async fn olvidar_un_programa_con_red_denegada_retira_el_corte() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/home/x/e.AppImage";
+        service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        assert!(firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+        let (servicio, _oyente) = par_de_conexiones().await;
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        let policy = service.store.load(1000).unwrap();
+        assert_eq!(policy.decision(binary, "network"), Decision::Unknown);
+        assert!(
+            !firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+            "olvidar tenía que retirar el corte de red"
+        );
+    }
+
+    /// #143, combinada: red `Denied` y cámara concedida. Se retira el perfil de
+    /// AppArmor, se retira el corte y se avisa de ambos recursos.
+    #[tokio::test]
+    async fn olvidar_un_programa_con_red_denegada_y_camara_retira_perfil_y_corte_y_avisa_de_ambos()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        std::fs::write(&perfil, b"# perfil de prueba\n").unwrap();
+        service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        assert!(firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        assert!(!perfil.exists(), "el perfil tenía que retirarse");
+        assert!(
+            !firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+            "el corte de red tenía que retirarse"
+        );
+        let mut vistas = senales_en(flujo, &servicio).await;
+        vistas.sort();
+        assert_eq!(
+            vistas,
+            vec![(1000, "camera".to_string()), (1000, "network".to_string())]
+        );
+    }
+
+    /// No regresión: olvidar con la red `Allowed` (sin corte) sale bien, no corta
+    /// nada y avisa de `network` igual, para que el suscriptor refresque.
+    #[tokio::test]
+    async fn olvidar_un_programa_con_red_permitida_no_corta_y_avisa() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/home/x/f.AppImage";
+        service
+            .guardar_red(1000, binary.into(), true)
+            .await
+            .unwrap();
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        assert!(!firewall::enrolar::esta_cortado(&service.red, 1000, binary));
         assert_eq!(
             senales_en(flujo, &servicio).await,
-            vec![(1000, "camera".to_string())],
-            "avisa de la cámara y no de `network`"
+            vec![(1000, "network".to_string())]
+        );
+    }
+
+    /// Olvidar un programa sin decisión de red no toca el conjunto del
+    /// cortafuegos: un corte ajeno a la política (otro uid) queda intacto.
+    #[tokio::test]
+    async fn olvidar_un_programa_sin_decision_de_red_no_toca_el_cortafuegos() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/home/x/g.AppImage";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        firewall::enrolar::fijar(&service.red, 1000, binary, true);
+        let (servicio, _oyente) = par_de_conexiones().await;
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        assert!(
+            firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+            "sin decisión de red no hay corte que retirar"
         );
     }
 
@@ -5454,7 +5611,7 @@ mod tests_reask {
         assert!(firewall::enrolar::esta_cortado(&service.red, 1000, binary));
 
         // Desincroniza el conjunto vivo sin tocar la política guardada.
-        service.sincronizar_red(1000, binary.into(), false).await;
+        firewall::enrolar::fijar(&service.red, 1000, binary, false);
         assert!(!firewall::enrolar::esta_cortado(&service.red, 1000, binary));
 
         let cambio = service
@@ -5466,6 +5623,49 @@ mod tests_reask {
             firewall::enrolar::esta_cortado(&service.red, 1000, binary),
             "aunque no haya aviso, la resincronización corre igual"
         );
+    }
+
+    /// #142: el conjunto de red cortada se actualiza DENTRO del `write_lock`,
+    /// después de persistir. La carrera sólo se ve con paralelismo real, así que se
+    /// vigila en la fuente: `fijar` tiene que caer entre el `save` y el cierre de
+    /// la sección crítica, antes del barrido de pids vivos. Sin el fix `fijar`
+    /// vivía en `sincronizar_red`, fuera del lock.
+    #[test]
+    fn guardar_red_fija_el_corte_dentro_del_write_lock() {
+        let cuerpo = cuerpo_de("async fn guardar_red(");
+        let lock = cuerpo.find("write_lock.lock()").expect("el lock");
+        let guardado = cuerpo.find("self.store.save(").expect("el guardado");
+        let fijar = cuerpo
+            .find("enrolar::fijar(")
+            .expect("`fijar` tiene que estar en el cuerpo de guardar_red");
+        let barrido = cuerpo
+            .find("self.resincronizar_red_viva(")
+            .expect("el barrido de pids vivos");
+        assert!(
+            lock < guardado && guardado < fijar,
+            "`fijar` va tras el save"
+        );
+        assert!(
+            fijar < barrido,
+            "`fijar` va antes del barrido, fuera del lock"
+        );
+        // Entre `fijar` y el barrido se cierra el bloque del lock.
+        assert!(
+            cuerpo[fijar..barrido].contains("};"),
+            "`fijar` tiene que quedar dentro del bloque del write_lock"
+        );
+    }
+
+    /// #142: `sincronizar_red` ya no existe y el barrido de pids vivos no vuelve
+    /// a fijar el conjunto por su cuenta (fuera del lock).
+    #[test]
+    fn el_barrido_de_red_viva_no_fija_el_corte() {
+        let completa = include_str!("main.rs");
+        let fuente = completa.split("mod tests_reask").next().unwrap();
+        assert!(!fuente.contains("fn sincronizar_red"));
+        assert!(!fuente.contains(".sincronizar_red("));
+        let barrido = cuerpo_de("async fn resincronizar_red_viva(");
+        assert!(!barrido.contains("enrolar::fijar("));
     }
 
     /// `SetPermission` no tiene bus en las pruebas, así que se vigila en la fuente
