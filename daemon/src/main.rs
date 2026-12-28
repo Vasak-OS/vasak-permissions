@@ -986,6 +986,68 @@ impl PermissionService {
             tracing::error!("No se pudo resincronizar el bloqueo por dominio: {e}");
         }
     }
+
+    /// Olvida **todas** las decisiones de un programa y sube la generación de
+    /// todos sus recursos (#133), bajo el `write_lock`. Separado de
+    /// `forget_permission` para poder probar la lógica sin un bus —el resto del
+    /// método identifica al llamante y pasa por polkit—, igual que
+    /// `reask`/`request_again` y `guardar_red`/`set_permission`. Vive en este
+    /// `impl` plano, fuera del bloque `#[interface]`, justamente para que no se
+    /// exporte como método D-Bus: expuesto, cualquier proceso de sesión podría
+    /// revocar permisos de un `uid`/binario a su elección, sin polkit.
+    async fn olvidar_programa(&self, uid: u32, binary_path: &str) -> zbus::fdo::Result<()> {
+        let _guard = self.write_lock.lock().await;
+        // Olvidar el programa entero también es un reset (#133): sube la
+        // generación de todos sus recursos, para que un diálogo abierto de
+        // cualquiera de ellos descarte su respuesta en vez de volver a escribirla
+        // sobre el `Unknown` que este olvido deja.
+        self.bump_generaciones_de(uid, binary_path);
+        let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
+
+        // Qué recursos de hardware (cámara/micrófono/credenciales) tenía
+        // concedidos ANTES de olvidar. Son los únicos que viven en el perfil de
+        // AppArmor, así que son los que dejaron una excepción en disco. Se mira
+        // antes del `forget`, que borra las decisiones.
+        //
+        // Una identidad del portal no es una ruta de ejecutable: nunca tuvo
+        // perfil —`set_permission` la guarda antes de tocar AppArmor por la misma
+        // razón—, así que no hay nada que reconciliar y olvidar sólo borra la
+        // decisión. Saltearla acá además evita intentar leer un perfil cuyo
+        // nombre, derivado de un `app_id` largo, podría exceder `NAME_MAX` y
+        // hacer fallar el olvido sin necesidad.
+        let tenia_excepcion = if vasak_permissions_protocol::is_portal_key(binary_path) {
+            Vec::new()
+        } else {
+            excepcion::permitidos_de(&policy, binary_path)
+        };
+
+        policy.forget(binary_path);
+
+        // Olvidar deja la política en `Unknown` para todo el programa, pero el
+        // perfil de AppArmor es un archivo aparte: si había una excepción de
+        // hardware, el perfil sigue concediendo (`/dev/video*`, el micrófono, las
+        // credenciales) a nivel kernel hasta la próxima decisión explícita del
+        // mismo ejecutable (#132). Hay que retirarla acá también.
+        //
+        // Se reconcilia por el MISMO camino que una decisión de Configuración: el
+        // conjunto nuevo —`permitidos_de` tras olvidar— es vacío, así que
+        // `aplicar` borra el perfil y el general vuelve a enganchar, y
+        // `reconciliar_excepcion` deja perfil y decisión consistentes (si no se
+        // puede retirar el perfil, no se da el olvido por hecho). El `resource_id`
+        // es uno de los recursos que SÍ vivían en el perfil: le dice a
+        // `reconciliar_excepcion` que el cambio lo toca; el perfil se reconstruye
+        // desde el conjunto completo, no desde ese id.
+        //
+        // Si no tenía ninguna excepción de hardware, no hay perfil que tocar y
+        // alcanza con guardar el olvido.
+        if let Some(recurso) = tenia_excepcion.first() {
+            let ahora = excepcion::permitidos_de(&policy, binary_path);
+            return self
+                .reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
+                .await;
+        }
+        self.store.save(uid, &policy).map_err(FdoError::Failed)
+    }
 }
 
 #[interface(name = "ar.net.vasak.os.Permissions")]
@@ -1220,65 +1282,6 @@ impl PermissionService {
         let caller = caller_of(connection, &header).await?;
         polkit::authorize(connection, &caller).await?;
         self.olvidar_programa(caller.uid, &binary_path).await
-    }
-
-    /// Olvida **todas** las decisiones de un programa y sube la generación de
-    /// todos sus recursos (#133), bajo el `write_lock`. Separado de
-    /// `forget_permission` para poder probar la lógica sin un bus —el resto del
-    /// método identifica al llamante y pasa por polkit—, igual que
-    /// `reask`/`request_again` y `guardar_red`/`set_permission`.
-    async fn olvidar_programa(&self, uid: u32, binary_path: &str) -> zbus::fdo::Result<()> {
-        let _guard = self.write_lock.lock().await;
-        // Olvidar el programa entero también es un reset (#133): sube la
-        // generación de todos sus recursos, para que un diálogo abierto de
-        // cualquiera de ellos descarte su respuesta en vez de volver a escribirla
-        // sobre el `Unknown` que este olvido deja.
-        self.bump_generaciones_de(uid, binary_path);
-        let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
-
-        // Qué recursos de hardware (cámara/micrófono/credenciales) tenía
-        // concedidos ANTES de olvidar. Son los únicos que viven en el perfil de
-        // AppArmor, así que son los que dejaron una excepción en disco. Se mira
-        // antes del `forget`, que borra las decisiones.
-        //
-        // Una identidad del portal no es una ruta de ejecutable: nunca tuvo
-        // perfil —`set_permission` la guarda antes de tocar AppArmor por la misma
-        // razón—, así que no hay nada que reconciliar y olvidar sólo borra la
-        // decisión. Saltearla acá además evita intentar leer un perfil cuyo
-        // nombre, derivado de un `app_id` largo, podría exceder `NAME_MAX` y
-        // hacer fallar el olvido sin necesidad.
-        let tenia_excepcion = if vasak_permissions_protocol::is_portal_key(binary_path) {
-            Vec::new()
-        } else {
-            excepcion::permitidos_de(&policy, binary_path)
-        };
-
-        policy.forget(binary_path);
-
-        // Olvidar deja la política en `Unknown` para todo el programa, pero el
-        // perfil de AppArmor es un archivo aparte: si había una excepción de
-        // hardware, el perfil sigue concediendo (`/dev/video*`, el micrófono, las
-        // credenciales) a nivel kernel hasta la próxima decisión explícita del
-        // mismo ejecutable (#132). Hay que retirarla acá también.
-        //
-        // Se reconcilia por el MISMO camino que una decisión de Configuración: el
-        // conjunto nuevo —`permitidos_de` tras olvidar— es vacío, así que
-        // `aplicar` borra el perfil y el general vuelve a enganchar, y
-        // `reconciliar_excepcion` deja perfil y decisión consistentes (si no se
-        // puede retirar el perfil, no se da el olvido por hecho). El `resource_id`
-        // es uno de los recursos que SÍ vivían en el perfil: le dice a
-        // `reconciliar_excepcion` que el cambio lo toca; el perfil se reconstruye
-        // desde el conjunto completo, no desde ese id.
-        //
-        // Si no tenía ninguna excepción de hardware, no hay perfil que tocar y
-        // alcanza con guardar el olvido.
-        if let Some(recurso) = tenia_excepcion.first() {
-            let ahora = excepcion::permitidos_de(&policy, binary_path);
-            return self
-                .reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
-                .await;
-        }
-        self.store.save(uid, &policy).map_err(FdoError::Failed)
     }
 
     /// Deja que una aplicación vuelva a pedir **su propio** permiso sobre un
@@ -2260,6 +2263,25 @@ mod tests_interfaz {
             "la señal lleva un solo argumento: {senal}"
         );
         assert!(senal.contains(r#"type="u""#), "{senal}");
+    }
+
+    /// `olvidar_programa` es la lógica interna que `ForgetPermission` llama
+    /// *después* de pasar por polkit. Si vive dentro del bloque `#[interface]`,
+    /// zbus la exporta como `OlvidarPrograma(uid, binary_path)` **sin polkit**:
+    /// cualquiera en el bus revoca permisos de otro usuario. La interfaz no debe
+    /// exponerla, y el camino autorizado (`ForgetPermission`) debe seguir ahí.
+    #[test]
+    fn la_interfaz_no_expone_olvidar_programa_y_conserva_forget_permission() {
+        let xml = introspeccion();
+
+        assert!(
+            !xml.contains(r#"<method name="OlvidarPrograma">"#),
+            "OlvidarPrograma se exporta por D-Bus sin polkit:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"<method name="ForgetPermission">"#),
+            "falta ForgetPermission, el único camino autorizado:\n{xml}"
+        );
     }
 
     /// El bloqueo por dominio (M2) expone `SetDomainRule` y `ListDomainRules` con
