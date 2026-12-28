@@ -3850,4 +3850,150 @@ mod tests_reask {
         assert!(!excepcion::afecta_el_perfil("second-screen"));
         assert!(!excepcion::afecta_el_perfil("recurso-inexistente"));
     }
+
+    /// Corre la prueba de punta a punta de la delegación de `input` en un
+    /// proceso hijo con `VASAK_PERMISSIONS_TEST_ROOT`: esa variable hace que un
+    /// delegado y un requester se reconozcan por nombre de archivo, y fijarla en
+    /// este proceso alteraría a las demás pruebas (que corren en paralelo).
+    const NOMBRE_DE_LA_PRUEBA_DE_DELEGACION: &str =
+        "la_delegacion_no_puede_originar_el_consentimiento_de_input";
+
+    /// Un recurso acotado a un único consumidor (`input`, del KVM) sólo lo pide
+    /// su requester directo por `CheckPermission`. Un delegado admitido que
+    /// pregunta por `input` a nombre del PID real de vasak-connect por
+    /// `CheckPermissionFor` tiene que recibir `AccessDenied`, sin diálogo.
+    ///
+    /// Sin la guarda, esa llamada llegaba a `decide`, que abre el diálogo de
+    /// consentimiento —acá, sin agente, contesta `false`— y devuelve `Ok(false)`:
+    /// un delegado podía así disparar el diálogo y front-runear la decisión que
+    /// el requester real reusa. El error distingue las dos conductas.
+    ///
+    /// Se ejercita por un bus privado de verdad: `check_permission_for` fija al
+    /// llamante por el PID que le informa el bus, y no hay forma de llamarlo sin
+    /// uno. El delegado es un `dbus-send` copiado como `vasak-accounts` y el
+    /// sujeto, un `sleep` copiado como `vasak-connect`.
+    #[tokio::test]
+    async fn la_delegacion_no_puede_originar_el_consentimiento_de_input() {
+        use std::io::BufRead;
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_none() {
+            // Proceso padre: relanza esta misma prueba con la variable puesta y
+            // exige que haya corrido de verdad (no un filtro que no encontró nada).
+            let dir = tempfile::tempdir().unwrap();
+            let propio = module_path!().split_once("::").unwrap().1;
+            let salida = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{propio}::{NOMBRE_DE_LA_PRUEBA_DE_DELEGACION}"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("VASAK_PERMISSIONS_TEST_ROOT", dir.path())
+                .output()
+                .unwrap();
+            let texto = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&salida.stdout),
+                String::from_utf8_lossy(&salida.stderr)
+            );
+            assert!(salida.status.success(), "la prueba hija falló:\n{texto}");
+            assert!(texto.contains("1 passed"), "la hija no corrió:\n{texto}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let copiar = |origen: &str, nombre: &str| {
+            let destino = dir.path().join(nombre);
+            std::fs::copy(origen, &destino).unwrap();
+            std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755)).unwrap();
+            destino
+        };
+        let delegado = copiar("/usr/bin/dbus-send", "vasak-accounts");
+        let requester = copiar("/usr/bin/sleep", "vasak-connect");
+
+        // Bus privado y hermético: una sola dirección, sin servicios ajenos.
+        let socket = dir.path().join("bus");
+        let config = dir.path().join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>unix:path={}</listen>\
+                 <auth>EXTERNAL</auth><policy context=\"default\">\
+                 <allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                socket.display()
+            ),
+        )
+        .unwrap();
+        let mut bus = std::process::Command::new("dbus-daemon")
+            .args(["--nofork", "--print-address=1", "--config-file"])
+            .arg(&config)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("hace falta dbus-daemon");
+        let mut direccion = String::new();
+        std::io::BufReader::new(bus.stdout.take().unwrap())
+            .read_line(&mut direccion)
+            .unwrap();
+        let direccion = direccion.trim().to_string();
+
+        // El proceso por el que se pregunta: el «vasak-connect» real.
+        let mut sujeto = std::process::Command::new(&requester)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = sujeto.id();
+        let inicio = polkit::start_time_of(pid).unwrap();
+
+        let servicio = servicio_con_almacen(&dir);
+        let _conexion = zbus::connection::Builder::address(direccion.as_str())
+            .unwrap()
+            .name(vasak_permissions_protocol::SERVICE_NAME)
+            .unwrap()
+            .serve_at(vasak_permissions_protocol::SERVICE_PATH, servicio)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let respuesta = tokio::process::Command::new(&delegado)
+            // `--session` y no `--address`: con éste `dbus-send` no se registra
+            // en el bus (no manda `Hello`) y el bus le niega todo.
+            .env("DBUS_SESSION_BUS_ADDRESS", &direccion)
+            .arg("--session")
+            .arg("--print-reply")
+            .arg(format!(
+                "--dest={}",
+                vasak_permissions_protocol::SERVICE_NAME
+            ))
+            .arg(vasak_permissions_protocol::SERVICE_PATH)
+            .arg(format!(
+                "{}.CheckPermissionFor",
+                vasak_permissions_protocol::SERVICE_INTERFACE
+            ))
+            .arg(format!("uint32:{pid}"))
+            .arg(format!("uint64:{inicio}"))
+            .arg("string:input")
+            .arg("string:")
+            .output()
+            .await
+            .unwrap();
+
+        let _ = sujeto.kill();
+        let _ = sujeto.wait();
+        let _ = bus.kill();
+        let _ = bus.wait();
+
+        let texto = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&respuesta.stdout),
+            String::from_utf8_lossy(&respuesta.stderr)
+        );
+        assert!(
+            texto.contains("org.freedesktop.DBus.Error.AccessDenied"),
+            "un delegado pudo originar el consentimiento de `input` por \
+             delegación (se esperaba AccessDenied):\n{texto}"
+        );
+    }
 }
