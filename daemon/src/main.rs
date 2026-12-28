@@ -775,14 +775,31 @@ impl PermissionService {
         // igual tiene que caer.
         self.bump_generacion(uid, binary_path, resource_id);
         let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
+        // La decisión efectiva previa, ANTES de olvidar. Sólo si era una decisión
+        // REAL (presente y ≠ `Unknown`) el olvido mueve el veredicto y hay algo que
+        // avisar; es el mismo predicado que usa `decided_resources` en el camino de
+        // olvidar-el-programa-entero.
+        let previa = policy.decision(binary_path, resource_id);
         if policy.forget_resource(binary_path, resource_id) {
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
-            // Olvidar el recurso lo devolvió a `Unknown`: es un cambio persistido,
-            // así que se avisa en vivo (#4) con el uid del llamante, igual que
-            // `set_permission` (ver `avisar_cambio`). La rama `else` no avisa: ahí
-            // no había decisión que olvidar, el recurso ya estaba en `Unknown` y
-            // nada cambió.
-            Self::avisar_cambio(connection, uid, resource_id, &Ok(())).await;
+            // Olvidar una decisión real la devolvió a `Unknown`: es un cambio
+            // persistido, así que se avisa en vivo (#4) con el uid del llamante,
+            // igual que `set_permission` (ver `avisar_cambio`). Se emite SÓLO si la
+            // decisión previa era real: olvidar un `Unknown` explícito deja el
+            // veredicto en `Unknown` y el emit sería redundante. Hoy ese caso no es
+            // alcanzable —todo lo que se graba pasa por `from_answer` (Allowed/Denied)
+            // o `record_observed_block` (Denied)—, pero el gate queda defensivo y
+            // coherente con el camino entero. La rama `else` tampoco avisa: ahí no
+            // había nada que olvidar, el recurso ya estaba en `Unknown`.
+            //
+            // `network` se excluye del aviso acá por lo mismo que en
+            // `olvidar_programa`: este camino no reconcilia el corte del cortafuegos
+            // (gap preexistente, issues #142/#143), así que emitir `network` sería
+            // una señal engañosa —el suscriptor re-consulta, ve `Unknown`, pero el
+            // corte sigue—. Se reactiva cuando ese gap se cierre.
+            if previa != Decision::Unknown && resource_id != "network" {
+                Self::avisar_cambio(connection, uid, resource_id, &Ok(())).await;
+            }
             tracing::info!(
                 "Re-pedido de '{resource_id}' por {binary_path} (usuario {uid}); \
                  se olvidó la decisión anterior, el próximo chequeo vuelve a preguntar"
@@ -1165,6 +1182,21 @@ impl PermissionService {
         // mira el `Result` y no emite sobre un cambio que no quedó en disco.
         if resultado.is_ok() {
             for recurso in &cambiados {
+                // `network` se suprime adrede en ESTE camino de olvido: olvidar el
+                // programa entero NO reconcilia el conjunto de corte del cortafuegos
+                // (acá no se llama `sincronizar_red` — gap de enforcement
+                // preexistente, fuera de alcance). Emitir `PermissionChanged` para
+                // `network` sería engañoso: el suscriptor (`vasak-connect`)
+                // re-consultaría, vería `Unknown`, pero el cortafuegos seguiría
+                // cortando hasta un reinicio o un cambio de red posterior. Se
+                // reactiva cuando ese gap se cierre en un follow-up. Los demás
+                // recursos sí quedan consistentes al olvidar —hardware ya
+                // reconciliado por `reconciliar_excepcion`, y los de consentimiento
+                // (second-screen, files, web) cuyo próximo chequeo queda en `Unknown`
+                // sin enforcement colgado—, así que se siguen emitiendo.
+                if recurso == "network" {
+                    continue;
+                }
                 Self::avisar_cambio(connection, uid, recurso, &resultado).await;
             }
         }
@@ -2679,10 +2711,19 @@ mod tests_interfaz {
     /// método: el cambio ya quedó guardado y `avisar_cambio` no devuelve error.
     #[tokio::test]
     async fn un_fallo_de_emision_no_tumba_el_cambio_ya_persistido() {
-        let (servicio, oyente) = par_de_conexiones().await;
-        drop(oyente);
-        // No entra en pánico ni propaga: el tipo de retorno es `()`.
-        PermissionService::avisar_cambio(&servicio, 1000, "input", &Ok(())).await;
+        let (servicio, _oyente) = par_de_conexiones().await;
+        // Se cierra la conexión EMISORA (no sólo el otro extremo): después de
+        // `close` toda escritura falla, así que la emisión falla seguro.
+        servicio.clone().close().await.unwrap();
+        let emisor = SignalEmitter::new(&servicio, SERVICE_PATH).unwrap();
+        assert!(
+            PermissionService::permission_changed(&emisor, 1000, "input")
+                .await
+                .is_err(),
+            "con la emisora cerrada la emisión tiene que fallar"
+        );
+        // Ejerce la rama de fallo: no entra en pánico ni propaga; el retorno es `()`.
+        let () = PermissionService::avisar_cambio(&servicio, 1000, "input", &Ok(())).await;
     }
 
     /// El bloqueo por dominio (M2) expone `SetDomainRule` y `ListDomainRules` con
@@ -5003,6 +5044,69 @@ mod tests_reask {
             senales_en(flujo, &servicio).await.is_empty(),
             "un olvido que falló no puede avisar de un cambio"
         );
+    }
+
+    /// Olvidar el programa entero NO emite `network`: ese camino no reconcilia el
+    /// cortafuegos, así que avisar sería engañoso. Los demás recursos sí avisan.
+    #[tokio::test]
+    async fn olvidar_un_programa_no_emite_permission_changed_de_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        con_decision(&service, 1000, binary, "network", Decision::Denied);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        assert_eq!(
+            senales_en(flujo, &servicio).await,
+            vec![(1000, "camera".to_string())],
+            "avisa de la cámara y no de `network`"
+        );
+    }
+
+    /// Volver a pedir un recurso cuya decisión guardada es un `Unknown` explícito
+    /// no mueve el veredicto (`Unknown` -> `Unknown`): no avisa nada.
+    #[tokio::test]
+    async fn volver_a_pedir_un_recurso_en_unknown_explicito_no_emite() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Unknown);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .reask(&servicio, 1000, binary, "camera", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        assert!(senales_en(flujo, &servicio).await.is_empty());
+    }
+
+    /// Volver a pedir `network` no avisa: ese camino no reconcilia el corte del
+    /// cortafuegos, así que la señal sería engañosa. Con una decisión real
+    /// (`Denied`) el único freno es la exclusión de `network`.
+    #[tokio::test]
+    async fn volver_a_pedir_network_no_emite_permission_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "network", Decision::Denied);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .reask(&servicio, 1000, binary, "network", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        assert!(senales_en(flujo, &servicio).await.is_empty());
     }
 
     /// Bloqueante 2: volver a pedir un recurso concedido lo deja en `Unknown` y
