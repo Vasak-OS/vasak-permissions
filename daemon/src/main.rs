@@ -2538,7 +2538,7 @@ mod tests_interfaz {
     }
 
     /// Conexión punto a punto entre dos extremos, sin bus: devuelve (servicio, oyente).
-    async fn par_de_conexiones() -> (Connection, Connection) {
+    pub(super) async fn par_de_conexiones() -> (Connection, Connection) {
         let (lado_servicio, lado_oyente) = tokio::net::UnixStream::pair().unwrap();
         let guid = zbus::Guid::generate();
         let (servicio, oyente) = tokio::try_join!(
@@ -2559,9 +2559,21 @@ mod tests_interfaz {
     /// cuerpos `(uid, recurso)`. Se corta con un mensaje `Fin` posterior: los mensajes
     /// de una conexión llegan en orden, así que cuando el `Fin` llega ya llegó
     /// todo lo emitido antes, sin dormir.
-    async fn senales_recibidas(servicio: &Connection, oyente: &Connection) -> Vec<(u32, String)> {
+    pub(super) async fn senales_recibidas(
+        servicio: &Connection,
+        oyente: &Connection,
+    ) -> Vec<(u32, String)> {
+        senales_en(zbus::MessageStream::from(oyente), servicio).await
+    }
+
+    /// Como [`senales_recibidas`], pero con el flujo ya suscripto. Hay que usarla
+    /// cuando entre la emisión y la lectura hay trabajo asíncrono: el flujo sólo ve
+    /// lo que llega después de suscribirse, así que se suscribe ANTES de actuar.
+    pub(super) async fn senales_en(
+        mut flujo: zbus::MessageStream,
+        servicio: &Connection,
+    ) -> Vec<(u32, String)> {
         use futures_util::StreamExt;
-        let mut flujo = zbus::MessageStream::from(oyente);
         servicio
             .emit_signal(
                 None::<&str>,
@@ -2853,6 +2865,15 @@ mod tests_reask {
 
     use vasak_permissions_protocol::{Application, Decision, Provenance};
 
+    use super::tests_interfaz::{par_de_conexiones, senales_en};
+
+    /// Una conexión desechable para las pruebas que no miran la señal
+    /// `PermissionChanged`: el otro extremo se va y la emisión falla sin
+    /// consecuencias (`avisar_cambio` sólo registra el fallo).
+    async fn conexion_de_prueba() -> Connection {
+        par_de_conexiones().await.0
+    }
+
     /// Un servicio con un almacén en un directorio temporal: `un_servicio`
     /// apunta a `/var/lib`, que no se puede escribir en una prueba.
     fn servicio_con_almacen(dir: &tempfile::TempDir) -> PermissionService {
@@ -3120,7 +3141,13 @@ mod tests_reask {
         con_decision(&service, 1000, binary, "camera", Decision::Denied);
 
         service
-            .reask(1000, binary, "camera", Instant::now())
+            .reask(
+                &conexion_de_prueba().await,
+                1000,
+                binary,
+                "camera",
+                Instant::now(),
+            )
             .await
             .expect("el re-pedido tiene que pasar");
 
@@ -3143,7 +3170,13 @@ mod tests_reask {
         // Partiendo de «permitido».
         con_decision(&service, 1000, binary, "camera", Decision::Allowed);
         service
-            .reask(1000, binary, "camera", Instant::now())
+            .reask(
+                &conexion_de_prueba().await,
+                1000,
+                binary,
+                "camera",
+                Instant::now(),
+            )
             .await
             .expect("pasa");
         assert_ne!(
@@ -3155,7 +3188,13 @@ mod tests_reask {
         // Partiendo de nada: tampoco inventa un permiso.
         let service2 = servicio_con_almacen(&dir);
         service2
-            .reask(1001, binary, "microphone", Instant::now())
+            .reask(
+                &conexion_de_prueba().await,
+                1001,
+                binary,
+                "microphone",
+                Instant::now(),
+            )
             .await
             .expect("pasa");
         assert_eq!(
@@ -3180,14 +3219,16 @@ mod tests_reask {
 
         con_decision(&service, 1000, binary, "camera", Decision::Denied);
         service
-            .reask(1000, binary, "camera", ahora)
+            .reask(&conexion_de_prueba().await, 1000, binary, "camera", ahora)
             .await
             .expect("el primero pasa");
 
         // Se vuelve a dejar un «denegado» para comprobar que el segundo no lo
         // toca.
         con_decision(&service, 1000, binary, "camera", Decision::Denied);
-        let resultado = service.reask(1000, binary, "camera", ahora).await;
+        let resultado = service
+            .reask(&conexion_de_prueba().await, 1000, binary, "camera", ahora)
+            .await;
 
         assert!(
             matches!(resultado, Err(FdoError::LimitsExceeded(_))),
@@ -3210,6 +3251,7 @@ mod tests_reask {
 
         let resultado = service
             .reask(
+                &conexion_de_prueba().await,
                 1000,
                 "/usr/bin/vasak-file-manager",
                 "account.email",
@@ -3235,13 +3277,25 @@ mod tests_reask {
         // Varios intentos fuera de alcance seguidos.
         for _ in 0..3 {
             assert!(service
-                .reask(1000, gestor, "account.email", ahora)
+                .reask(
+                    &conexion_de_prueba().await,
+                    1000,
+                    gestor,
+                    "account.email",
+                    ahora
+                )
                 .await
                 .is_err());
         }
         // El recurso que sí puede pedir se re-pide igual: el techo está intacto.
         service
-            .reask(1000, gestor, "account.drive", ahora)
+            .reask(
+                &conexion_de_prueba().await,
+                1000,
+                gestor,
+                "account.drive",
+                ahora,
+            )
             .await
             .expect("un recurso en alcance se re-pide aunque antes se hayan rechazado otros");
     }
@@ -3257,6 +3311,7 @@ mod tests_reask {
 
         service
             .reask(
+                &conexion_de_prueba().await,
                 1000,
                 "/usr/bin/vasak-contacts",
                 "store.email.interactions",
@@ -3271,7 +3326,9 @@ mod tests_reask {
             ("/usr/bin/vasak-mail", "store.email.interactions"),
             ("/usr/bin/vasak-file-manager", "store.email.interactions"),
         ] {
-            let resultado = service.reask(1000, binario, recurso, ahora).await;
+            let resultado = service
+                .reask(&conexion_de_prueba().await, 1000, binario, recurso, ahora)
+                .await;
             assert!(
                 matches!(resultado, Err(FdoError::AccessDenied(_))),
                 "{binario} no tenía que poder re-pedir {recurso}: {resultado:?}"
@@ -3288,12 +3345,24 @@ mod tests_reask {
         let ahora = Instant::now();
 
         service
-            .reask(1000, "/usr/bin/vasak-mail", "store.email", ahora)
+            .reask(
+                &conexion_de_prueba().await,
+                1000,
+                "/usr/bin/vasak-mail",
+                "store.email",
+                ahora,
+            )
             .await
             .expect("el correo re-pide lo guardado");
 
         let resultado = service
-            .reask(1000, "/usr/bin/vasak-mail", "account.email", ahora)
+            .reask(
+                &conexion_de_prueba().await,
+                1000,
+                "/usr/bin/vasak-mail",
+                "account.email",
+                ahora,
+            )
             .await;
         assert!(
             matches!(resultado, Err(FdoError::AccessDenied(_))),
@@ -3309,7 +3378,13 @@ mod tests_reask {
         let service = servicio_con_almacen(&dir);
 
         let resultado = service
-            .reask(1000, "/usr/bin/vasak-connect", "no-existe", Instant::now())
+            .reask(
+                &conexion_de_prueba().await,
+                1000,
+                "/usr/bin/vasak-connect",
+                "no-existe",
+                Instant::now(),
+            )
             .await;
         assert!(matches!(resultado, Err(FdoError::InvalidArgs(_))));
     }
@@ -3417,7 +3492,13 @@ mod tests_reask {
         let binary = "/usr/bin/vasak-mail";
 
         service
-            .guardar_dominio(1000, binary.into(), "ads.com".into(), true)
+            .guardar_dominio(
+                &conexion_de_prueba().await,
+                1000,
+                binary.into(),
+                "ads.com".into(),
+                true,
+            )
             .await
             .expect("prender la regla tiene que guardar y sincronizar");
         // Quedó en la política guardada.
@@ -3433,7 +3514,13 @@ mod tests_reask {
 
         // Apagar la saca de los dos lados.
         service
-            .guardar_dominio(1000, binary.into(), "ads.com".into(), false)
+            .guardar_dominio(
+                &conexion_de_prueba().await,
+                1000,
+                binary.into(),
+                "ads.com".into(),
+                false,
+            )
             .await
             .expect("apagar la regla tiene que guardar y sincronizar");
         assert!(service.store.load(1000).unwrap().domain_rules().is_empty());
@@ -3448,12 +3535,24 @@ mod tests_reask {
         let service = servicio_con_almacen(&dir);
         let binary = "/usr/bin/vasak-mail";
         service
-            .guardar_dominio(1000, binary.into(), "ads.com".into(), true)
+            .guardar_dominio(
+                &conexion_de_prueba().await,
+                1000,
+                binary.into(),
+                "ads.com".into(),
+                true,
+            )
             .await
             .expect("prender");
         // Prenderla de nuevo: Ok, sin cambios.
         service
-            .guardar_dominio(1000, binary.into(), "ads.com".into(), true)
+            .guardar_dominio(
+                &conexion_de_prueba().await,
+                1000,
+                binary.into(),
+                "ads.com".into(),
+                true,
+            )
             .await
             .expect("idempotente");
         assert_eq!(service.store.load(1000).unwrap().domain_rules().len(), 1);
@@ -3487,7 +3586,7 @@ mod tests_reask {
             .expect("guardar_dominio en set_domain_rule");
         assert!(autorizar < llamada, "guardar_dominio corre tras polkit");
         assert!(
-            cuerpo.contains("self.guardar_dominio(caller.uid,"),
+            cuerpo.contains("self.guardar_dominio(connection, caller.uid,"),
             "el uid tiene que venir del llamante identificado"
         );
         assert_eq!(fuente.matches("self.guardar_dominio(").count(), 1);
@@ -3533,7 +3632,13 @@ mod tests_reask {
         let service = servicio_con_almacen(&dir);
         let binary = "/usr/bin/vasak-mail";
         service
-            .guardar_dominio(1000, binary.into(), "ads.com".into(), true)
+            .guardar_dominio(
+                &conexion_de_prueba().await,
+                1000,
+                binary.into(),
+                "ads.com".into(),
+                true,
+            )
             .await
             .unwrap();
 
@@ -3648,7 +3753,7 @@ mod tests_reask {
         std::fs::write(&perfil, b"# perfil de excepcion de prueba\n").unwrap();
 
         service
-            .olvidar_programa(uid, binary)
+            .olvidar_programa(&conexion_de_prueba().await, uid, binary)
             .await
             .expect("con el parser descargando bien, olvidar tiene que salir bien");
 
@@ -3723,7 +3828,7 @@ mod tests_reask {
         assert!(perfil.exists(), "precondición: el perfil existe");
 
         service
-            .olvidar_programa(1000, binary)
+            .olvidar_programa(&conexion_de_prueba().await, 1000, binary)
             .await
             .expect("olvidar tiene que salir bien");
 
@@ -3759,7 +3864,7 @@ mod tests_reask {
         );
 
         service
-            .olvidar_programa(1000, binary)
+            .olvidar_programa(&conexion_de_prueba().await, 1000, binary)
             .await
             .expect("el archivo dañado de 1001 no tiene que hacer fallar el olvido");
         assert!(
@@ -3854,7 +3959,10 @@ mod tests_reask {
         let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
         std::fs::write(&perfil, b"# perfil de excepcion de prueba\n").unwrap();
 
-        assert!(service.olvidar_programa(uid, binary).await.is_err());
+        assert!(service
+            .olvidar_programa(&conexion_de_prueba().await, uid, binary)
+            .await
+            .is_err());
 
         let policy = service.store.load(uid).unwrap();
         assert_eq!(
@@ -3885,7 +3993,7 @@ mod tests_reask {
         std::fs::write(&perfil, b"# perfil ajeno\n").unwrap();
 
         service
-            .olvidar_programa(uid, binary)
+            .olvidar_programa(&conexion_de_prueba().await, uid, binary)
             .await
             .expect("sin hardware concedido olvidar sólo guarda");
 
@@ -3921,7 +4029,7 @@ mod tests_reask {
         );
 
         service
-            .olvidar_programa(uid, &clave)
+            .olvidar_programa(&conexion_de_prueba().await, uid, &clave)
             .await
             .expect("una identidad de portal no tiene perfil que retirar");
 
@@ -3956,7 +4064,7 @@ mod tests_reask {
         service.store.save(uid, &policy).unwrap();
 
         service
-            .olvidar_programa(uid, &clave)
+            .olvidar_programa(&conexion_de_prueba().await, uid, &clave)
             .await
             .expect("olvidar una identidad de portal larga no debe fallar con ENAMETOOLONG");
 
@@ -4151,6 +4259,7 @@ mod tests_reask {
                 ResetConcurrente::VolverAPedir => {
                     self.servicio
                         .reask(
+                            &conexion_de_prueba().await,
                             self.uid,
                             &self.binary,
                             self.recurso,
@@ -4161,7 +4270,7 @@ mod tests_reask {
                 }
                 ResetConcurrente::OlvidarPrograma => {
                     self.servicio
-                        .olvidar_programa(self.uid, &self.binary)
+                        .olvidar_programa(&conexion_de_prueba().await, self.uid, &self.binary)
                         .await
                         .unwrap();
                 }
@@ -4706,5 +4815,317 @@ mod tests_reask {
             sobre_camera.contains("string \"allowed\""),
             "la consulta delegada de `camera` debía seguir contestando `allowed`:\n{sobre_camera}"
         );
+    }
+
+    // ── PermissionChanged en cada camino que muta un permiso (#4) ─────────────
+    //
+    // Cada prueba corre el camino real del servicio sobre una conexión punto a
+    // punto y mira qué señales `PermissionChanged` le llegan al otro extremo.
+
+    /// Concede cámara a `binary` con el parser de AppArmor en stub, para poder
+    /// olvidar sin tocar el sistema.
+    fn servicio_con_parser_stub(dir: &tempfile::TempDir) -> PermissionService {
+        let mut service = servicio_con_almacen(dir);
+        service.apparmor_parser = std::path::PathBuf::from("/bin/true");
+        service
+    }
+
+    /// Bloqueante 1: olvidar un programa con la cámara concedida avisa de la
+    /// cámara. Sin el fix `ForgetPermission` no emitía nada y un consumidor que
+    /// cacheaba la concesión seguía actuando sobre un permiso revocado.
+    #[tokio::test]
+    async fn olvidar_un_programa_con_camara_concedida_emite_permission_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        assert_eq!(
+            senales_en(flujo, &servicio).await,
+            vec![(1000, "camera".to_string())]
+        );
+    }
+
+    /// Olvidar emite uno por recurso que tenía decisión (permitido o denegado,
+    /// de hardware o no) y ninguno por uno que estaba en `Unknown`.
+    #[tokio::test]
+    async fn olvidar_un_programa_emite_uno_por_recurso_con_decision_y_ninguno_por_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        con_decision(&service, 1000, binary, "microphone", Decision::Denied);
+        con_decision(&service, 1000, binary, "second-screen", Decision::Allowed);
+        con_decision(&service, 1000, binary, "input", Decision::Unknown);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .olvidar_programa(&servicio, 1000, binary)
+            .await
+            .expect("olvidar tiene que salir bien");
+
+        let mut vistas = senales_en(flujo, &servicio).await;
+        vistas.sort();
+        assert_eq!(
+            vistas,
+            vec![
+                (1000, "camera".to_string()),
+                (1000, "microphone".to_string()),
+                (1000, "second-screen".to_string()),
+            ],
+            "uno por recurso decidido, ninguno por `input` (Unknown)"
+        );
+    }
+
+    /// Un programa sin decisiones no tiene nada que revocar: no avisa.
+    #[tokio::test]
+    async fn olvidar_un_programa_sin_decisiones_no_emite() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_parser_stub(&dir);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .olvidar_programa(&servicio, 1000, "/usr/bin/vasak-connect")
+            .await
+            .expect("olvidar un programa desconocido no falla");
+
+        assert!(senales_en(flujo, &servicio).await.is_empty());
+    }
+
+    /// Si olvidar no se pudo persistir, no hay cambio que avisar.
+    #[tokio::test]
+    async fn olvidar_un_programa_que_no_se_pudo_guardar_no_emite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = servicio_con_almacen(&dir);
+        // Parser que falla: la reconciliación de la excepción de cámara devuelve Err.
+        service.apparmor_parser = std::path::PathBuf::from("/bin/false");
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        let perfil = service.apparmor_dir.join(excepcion::nombre_de(binary));
+        std::fs::write(&perfil, b"# perfil de prueba\n").unwrap();
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        let resultado = service.olvidar_programa(&servicio, 1000, binary).await;
+
+        assert!(resultado.is_err(), "con el parser fallando, olvidar falla");
+        assert!(
+            senales_en(flujo, &servicio).await.is_empty(),
+            "un olvido que falló no puede avisar de un cambio"
+        );
+    }
+
+    /// Bloqueante 2: volver a pedir un recurso concedido lo deja en `Unknown` y
+    /// avisa de ese recurso con el uid del llamante.
+    #[tokio::test]
+    async fn volver_a_pedir_un_recurso_concedido_emite_permission_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/usr/bin/vasak-connect";
+        con_decision(&service, 1000, binary, "camera", Decision::Allowed);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .reask(&servicio, 1000, binary, "camera", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        assert_eq!(
+            senales_en(flujo, &servicio).await,
+            vec![(1000, "camera".to_string())]
+        );
+    }
+
+    /// Volver a pedir un recurso que ya estaba sin decidir no cambia nada: no avisa.
+    #[tokio::test]
+    async fn volver_a_pedir_un_recurso_sin_decision_no_emite() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .reask(
+                &servicio,
+                1000,
+                "/usr/bin/vasak-connect",
+                "camera",
+                Instant::now(),
+            )
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        assert!(senales_en(flujo, &servicio).await.is_empty());
+    }
+
+    /// `SetDomainRule` persiste la regla y avisa con el recurso `network`: el
+    /// bloqueo por dominio es un control de egreso de red.
+    #[tokio::test]
+    async fn guardar_una_regla_de_dominio_emite_permission_changed_de_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .guardar_dominio(
+                &servicio,
+                1000,
+                "/usr/bin/vasak-mail".into(),
+                "ads.com".into(),
+                true,
+            )
+            .await
+            .expect("la regla tiene que guardarse");
+
+        assert_eq!(
+            senales_en(flujo, &servicio).await,
+            vec![(1000, "network".to_string())]
+        );
+    }
+
+    /// Agente falso que contesta siempre `true` al diálogo.
+    struct AgenteQueAcepta;
+
+    #[zbus::interface(name = "ar.net.vasak.os.PermissionAgent")]
+    impl AgenteQueAcepta {
+        async fn request_permission(&self, _payload: &str) -> bool {
+            true
+        }
+    }
+
+    /// Corre `decide` con el recurso sin decidir y el diálogo contestado `true`,
+    /// y devuelve las señales que vio el otro extremo.
+    async fn senales_de_decide(recurso: &'static str) -> Vec<(u32, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = unsafe { libc::getuid() };
+        let subject = PinnedCaller::capture(std::process::id(), uid).unwrap();
+
+        let (lado_servicio, lado_agente) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let (servidor, conexion) = tokio::try_join!(
+            zbus::connection::Builder::unix_stream(lado_agente)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .serve_at("/agente", AgenteQueAcepta)
+                .unwrap()
+                .build(),
+            zbus::connection::Builder::unix_stream(lado_servicio)
+                .p2p()
+                .build(),
+        )
+        .unwrap();
+        service
+            .agents
+            .lock()
+            .await
+            .register(
+                uid,
+                vasak_permissions_protocol::AGENT_BINARY,
+                ":1.99".into(),
+                "/agente".into(),
+            )
+            .unwrap();
+
+        let flujo = zbus::MessageStream::from(&servidor);
+        let permitido = service
+            .decide(&conexion, &subject, recurso, String::new())
+            .await
+            .unwrap();
+        assert!(permitido, "el diálogo contestó que sí");
+        let vistas = senales_en(flujo, &conexion).await;
+        drop(servidor);
+        vistas
+    }
+
+    /// La respuesta de un diálogo (`Unknown` → permitido) es un cambio persistido
+    /// y avisa del recurso con el uid del llamante.
+    #[tokio::test]
+    async fn contestar_un_dialogo_emite_permission_changed() {
+        let uid = unsafe { libc::getuid() };
+        assert_eq!(
+            senales_de_decide("second-screen").await,
+            vec![(uid, "second-screen".to_string())]
+        );
+    }
+
+    /// Una decisión ya guardada no cambia al consultar: `decide` no avisa.
+    #[tokio::test]
+    async fn consultar_un_recurso_ya_decidido_no_emite() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let uid = unsafe { libc::getuid() };
+        let subject = PinnedCaller::capture(std::process::id(), uid).unwrap();
+        con_decision(
+            &service,
+            uid,
+            &subject.binary_path(),
+            "second-screen",
+            Decision::Allowed,
+        );
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        let permitido = service
+            .decide(&servicio, &subject, "second-screen", String::new())
+            .await
+            .unwrap();
+
+        assert!(permitido);
+        assert!(senales_en(flujo, &servicio).await.is_empty());
+    }
+
+    /// `RecordPortalDecision` identifica al llamante por el bus (sólo el agente),
+    /// así que no se puede correr sin un bus. Se vigila en la fuente que el aviso
+    /// se emita DESPUÉS de persistir, con el uid del llamante y el recurso.
+    #[test]
+    fn la_decision_del_portal_avisa_tras_persistir_con_uid_y_recurso() {
+        let completa = include_str!("main.rs");
+        let fuente = completa.split("mod tests_reask").next().unwrap();
+        let inicio = fuente
+            .find("async fn record_portal_decision(")
+            .expect("record_portal_decision");
+        let cuerpo = &fuente[inicio..];
+        let fin = cuerpo
+            .find(
+                "
+    }
+",
+            )
+            .expect("fin de record_portal_decision");
+        // Sólo código: un comentario que nombre la llamada no cuenta como aviso.
+        let cuerpo: String = cuerpo[..fin]
+            .lines()
+            .map(|linea| linea.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let guardar = cuerpo.find(".save(caller.uid").expect("el guardado");
+        let avisar = cuerpo
+            .find("Self::avisar_cambio(connection, caller.uid, &resource_id,")
+            .expect("el aviso lleva el uid del llamante y el recurso");
+        assert!(guardar < avisar, "el aviso corre antes de persistir");
+    }
+
+    /// Los tres métodos de D-Bus que antes no avisaban pasan la conexión al
+    /// cuerpo que muta, que es la que emite la señal.
+    #[test]
+    fn los_metodos_que_mutan_pasan_la_conexion_a_quien_emite() {
+        let completa = include_str!("main.rs");
+        let fuente = completa.split("mod tests_reask").next().unwrap();
+        assert!(fuente.contains("self.olvidar_programa(connection, caller.uid,"));
+        assert!(fuente.contains("self.guardar_dominio(connection, caller.uid,"));
+        assert!(fuente.contains("self.reask(\n            connection,"));
     }
 }
