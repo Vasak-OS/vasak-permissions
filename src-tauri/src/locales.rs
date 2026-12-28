@@ -344,30 +344,30 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         for lang in ["es", "en"] {
             let text = std::fs::read_to_string(root.join(format!("{lang}.yml"))).unwrap();
-            let mut dentro = false;
-            let mut bloque = String::new();
+            let mut inside = false;
+            let mut block = String::new();
             for line in text.lines() {
                 if line == "  input:" {
-                    dentro = true;
+                    inside = true;
                     continue;
                 }
-                if dentro {
+                if inside {
                     let indent = line.len() - line.trim_start().len();
                     if !line.trim().is_empty() && indent <= 2 {
                         break;
                     }
-                    bloque.push_str(&line.to_lowercase());
-                    bloque.push('\n');
+                    block.push_str(&line.to_lowercase());
+                    block.push('\n');
                 }
             }
             assert!(
-                !bloque.is_empty(),
+                !block.is_empty(),
                 "{lang}.yml: no se encontró resources.input"
             );
-            for palabra in ["teclado", "escrib", "keyboard", "type", "typing"] {
+            for word in ["teclado", "escrib", "keyboard", "type", "typing"] {
                 assert!(
-                    !bloque.contains(palabra),
-                    "{lang}.yml: el texto de input menciona «{palabra}»"
+                    !block.contains(word),
+                    "{lang}.yml: el texto de input menciona «{word}»"
                 );
             }
         }

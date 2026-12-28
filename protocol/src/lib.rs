@@ -359,7 +359,12 @@ fn sole_requester_allows(binary_path: &str, resource_id: &str) -> Option<bool> {
 
 /// Si `binary_path` puede llegar a pedir `resource_id`.
 ///
-/// Verdadero para todo lo que no esté en la lista: ver arriba por qué.
+/// El orden de decisión es: primero `network`, que siempre se permite (el
+/// kill-switch no es una capacidad acotada por alcance); después
+/// [`sole_requester_allows`], que para un recurso acotado a un único consumidor
+/// —hoy `input`, atado a `/usr/bin/vasak-connect`— niega a cualquier otro caller
+/// sin diálogo; y recién entonces [`scope_of`], donde un binario con alcance
+/// declarado queda limitado a él y uno sin alcance pasa (ver arriba por qué).
 pub fn may_request(binary_path: &str, resource_id: &str) -> bool {
     // El kill-switch de red queda fuera del acotado por alcance: no es una
     // capacidad que la aplicación declare (como `account.*`/`store.*`), sino una
