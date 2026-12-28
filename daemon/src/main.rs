@@ -2265,6 +2265,25 @@ mod tests_interfaz {
         assert!(senal.contains(r#"type="u""#), "{senal}");
     }
 
+    /// `olvidar_programa` es la lógica interna que `ForgetPermission` llama
+    /// *después* de pasar por polkit. Si vive dentro del bloque `#[interface]`,
+    /// zbus la exporta como `OlvidarPrograma(uid, binary_path)` **sin polkit**:
+    /// cualquiera en el bus revoca permisos de otro usuario. La interfaz no debe
+    /// exponerla, y el camino autorizado (`ForgetPermission`) debe seguir ahí.
+    #[test]
+    fn la_interfaz_no_expone_olvidar_programa_y_conserva_forget_permission() {
+        let xml = introspeccion();
+
+        assert!(
+            !xml.contains(r#"<method name="OlvidarPrograma">"#),
+            "OlvidarPrograma se exporta por D-Bus sin polkit:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"<method name="ForgetPermission">"#),
+            "falta ForgetPermission, el único camino autorizado:\n{xml}"
+        );
+    }
+
     /// El bloqueo por dominio (M2) expone `SetDomainRule` y `ListDomainRules` con
     /// las firmas que la pantalla arma: setear toma `(binary_path, domain, blocked)`
     /// y no devuelve nada; listar no toma nada y devuelve JSON (`s`). La IP nunca
