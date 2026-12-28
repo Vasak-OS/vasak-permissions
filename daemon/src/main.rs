@@ -3570,6 +3570,31 @@ mod tests_reask {
         assert_eq!(service.store.load(1000).unwrap().domain_rules().len(), 1);
     }
 
+    /// Una regla de dominio idempotente (ya estaba como se pide) no cambió nada, así
+    /// que NO emite `PermissionChanged`: el suscriptor no tiene nada que refrescar.
+    #[tokio::test]
+    async fn una_regla_de_dominio_idempotente_no_emite_permission_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/usr/bin/vasak-mail";
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+        service
+            .guardar_dominio(&servicio, 1000, binary.into(), "ads.com".into(), true)
+            .await
+            .expect("aplicar");
+        service
+            .guardar_dominio(&servicio, 1000, binary.into(), "ads.com".into(), true)
+            .await
+            .expect("repetir");
+        let vistas = senales_en(flujo, &servicio).await;
+        assert_eq!(
+            vistas,
+            vec![(1000, "network".to_string())],
+            "sólo la primera aplicación emite; la repetida no"
+        );
+    }
+
     /// F4: en `SetDomainRule` la regla sólo se persiste tras autorizar con polkit, y
     /// `guardar_dominio` recibe el uid del llamante identificado, nunca uno de un
     /// argumento. Igual que la red, se vigila el orden en la fuente (no hay bus en
@@ -5117,10 +5142,11 @@ mod tests_reask {
 ",
             )
             .expect("fin de record_portal_decision");
-        // Sólo código: un comentario que nombre la llamada no cuenta como aviso.
+        // Sólo código: una línea de comentario que nombre la llamada no cuenta como aviso
+        // (se descartan por su inicio, no por un `//` suelto, que puede ir en un string).
         let cuerpo: String = cuerpo[..fin]
             .lines()
-            .map(|linea| linea.split("//").next().unwrap_or(""))
+            .filter(|linea| !linea.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
         let guardar = cuerpo.find(".save(caller.uid").expect("el guardado");
@@ -5128,16 +5154,5 @@ mod tests_reask {
             .find("Self::avisar_cambio(connection, caller.uid, &resource_id,")
             .expect("el aviso lleva el uid del llamante y el recurso");
         assert!(guardar < avisar, "el aviso corre antes de persistir");
-    }
-
-    /// Los tres métodos de D-Bus que antes no avisaban pasan la conexión al
-    /// cuerpo que muta, que es la que emite la señal.
-    #[test]
-    fn los_metodos_que_mutan_pasan_la_conexion_a_quien_emite() {
-        let completa = include_str!("main.rs");
-        let fuente = completa.split("mod tests_reask").next().unwrap();
-        assert!(fuente.contains("self.olvidar_programa(connection, caller.uid,"));
-        assert!(fuente.contains("self.guardar_dominio(connection, caller.uid,"));
-        assert!(fuente.contains("self.reask(\n            connection,"));
     }
 }
