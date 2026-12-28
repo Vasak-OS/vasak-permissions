@@ -2661,7 +2661,7 @@ mod tests_reask {
 
     const CONNECT: &str = "/usr/bin/vasak-connect";
 
-    fn leer(service: &PermissionService, binary: &str, resource: &str) -> String {
+    fn read(service: &PermissionService, binary: &str, resource: &str) -> String {
         service
             .read_own_decision(1000, binary, resource)
             .expect("la lectura tiene que contestar")
@@ -2677,9 +2677,20 @@ mod tests_reask {
         con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
         con_decision(&service, 1000, CONNECT, "microphone", Decision::Denied);
 
-        assert_eq!(leer(&service, CONNECT, "camera"), "allowed");
-        assert_eq!(leer(&service, CONNECT, "microphone"), "denied");
-        assert_eq!(leer(&service, CONNECT, "network"), "unknown");
+        assert_eq!(read(&service, CONNECT, "camera"), "allowed");
+        assert_eq!(read(&service, CONNECT, "microphone"), "denied");
+        assert_eq!(read(&service, CONNECT, "network"), "unknown");
+    }
+
+    /// `input` lo puede pedir sólo `vasak-connect`: con una decisión `allowed`
+    /// guardada, la lectura devuelve `allowed`.
+    #[test]
+    fn la_lectura_de_input_devuelve_allowed_para_vasak_connect_si_lo_permitio() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        con_decision(&service, 1000, CONNECT, "input", Decision::Allowed);
+
+        assert_eq!(read(&service, CONNECT, "input"), "allowed");
     }
 
     /// La decisión se lee del usuario y del ejecutable del llamante, no de otros.
@@ -2695,7 +2706,7 @@ mod tests_reask {
             "otro usuario no hereda la decisión"
         );
         assert_eq!(
-            leer(&service, "/usr/bin/otra-app", "camera"),
+            read(&service, "/usr/bin/otra-app", "camera"),
             "unknown",
             "otro ejecutable no hereda la decisión"
         );
@@ -2724,38 +2735,39 @@ mod tests_reask {
         assert!(!vasak_permissions_protocol::may_request(fm, "camera"));
         con_decision(&service, 1000, fm, "camera", Decision::Allowed);
 
-        assert_eq!(leer(&service, fm, "camera"), "denied");
+        assert_eq!(read(&service, fm, "camera"), "denied");
         // `input` sólo lo puede pedir vasak-connect.
-        assert_eq!(leer(&service, "/usr/bin/otra-app", "input"), "denied");
+        assert_eq!(read(&service, "/usr/bin/otra-app", "input"), "denied");
     }
 
-    /// EL CENTRAL: el poll no audita. Un `unknown` es justo donde el método
-    /// hermano (`QueryPermissionFor`, vía `anotar_y_avisar`) deja rastro —anota un
-    /// bloqueo observado y la aplicación pasa a figurar en Privacidad y
-    /// seguridad—; `vasak-connect` re-consulta en cada chequeo del KVM y no puede
+    /// EL CENTRAL: el poll no audita. Un `unknown` es justo donde el camino que
+    /// audita (`audit::registrar_el_intento`, que usa el chequeo de permisos)
+    /// deja rastro —anota un bloqueo observado y la aplicación pasa a figurar en
+    /// Privacidad y seguridad—; esta prueba compara `read_own_decision` contra
+    /// ese camino, no contra `query_permission_for`; `vasak-connect` re-consulta en cada chequeo del KVM y no puede
     /// llenar la auditoría de bloqueos que nadie provocó.
     #[tokio::test]
-    async fn el_poll_de_un_unknown_no_deja_rastro_pero_el_hermano_si() {
+    async fn el_poll_de_un_unknown_no_deja_rastro_pero_registrar_el_intento_si() {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
 
         for _ in 0..5 {
-            assert_eq!(leer(&service, CONNECT, "camera"), "unknown");
+            assert_eq!(read(&service, CONNECT, "camera"), "unknown");
         }
-        let politica = service.store.load(1000).unwrap();
+        let policy = service.store.load(1000).unwrap();
         assert!(
-            !politica.is_observed_block(CONNECT, "camera"),
+            !policy.is_observed_block(CONNECT, "camera"),
             "el poll anotó un bloqueo observado"
         );
-        assert_eq!(politica.decision(CONNECT, "camera"), Decision::Unknown);
+        assert_eq!(policy.decision(CONNECT, "camera"), Decision::Unknown);
         assert!(
-            politica.entries().is_empty(),
+            policy.entries().is_empty(),
             "el poll dejó la aplicación anotada: {:?}",
-            politica.entries()
+            policy.entries()
         );
 
-        // Contraste, con el mismo almacén: lo que hace el hermano ante un `unknown`
-        // sí deja rastro. Si esto no dejara nada, la ausencia de arriba no
+        // Contraste, con el mismo almacén: lo que hace `registrar_el_intento` ante
+        // un `unknown` sí deja rastro. Si esto no dejara nada, la ausencia de arriba no
         // probaría nada.
         crate::audit::registrar_el_intento(
             &service.store,
@@ -2765,9 +2777,9 @@ mod tests_reask {
             "camera",
         )
         .await;
-        let politica = service.store.load(1000).unwrap();
-        assert!(politica.is_observed_block(CONNECT, "camera"));
-        assert!(!politica.entries().is_empty());
+        let policy = service.store.load(1000).unwrap();
+        assert!(policy.is_observed_block(CONNECT, "camera"));
+        assert!(!policy.entries().is_empty());
     }
 
     /// Un poll no escribe nada en disco: el almacén queda byte a byte igual, con
@@ -2777,7 +2789,7 @@ mod tests_reask {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
         con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
-        let foto = |d: &std::path::Path| {
+        let photo = |d: &std::path::Path| {
             let mut v: Vec<_> = std::fs::read_dir(d)
                 .unwrap()
                 .map(|e| {
@@ -2788,13 +2800,13 @@ mod tests_reask {
             v.sort();
             v
         };
-        let antes = foto(dir.path());
+        let before = photo(dir.path());
 
         for r in ["camera", "microphone", "network"] {
-            leer(&service, CONNECT, r);
+            read(&service, CONNECT, r);
         }
 
-        assert_eq!(foto(dir.path()), antes);
+        assert_eq!(photo(dir.path()), before);
     }
 
     /// No arrastra H1 (#133): el poll no toca el mapa de generaciones. Una
@@ -2807,13 +2819,13 @@ mod tests_reask {
     fn el_poll_no_toca_las_generaciones_ni_las_referencias_pendientes() {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
-        let guarda = service.capturar_generacion(1000, CONNECT, "camera");
+        let guard = service.capturar_generacion(1000, CONNECT, "camera");
         service.bump_generacion(1000, CONNECT, "camera");
         assert_eq!(service.generacion_actual(1000, CONNECT, "camera"), 1);
 
         for _ in 0..10 {
-            leer(&service, CONNECT, "camera");
-            leer(&service, CONNECT, "microphone");
+            read(&service, CONNECT, "camera");
+            read(&service, CONNECT, "microphone");
         }
 
         assert_eq!(service.generacion_actual(1000, CONNECT, "camera"), 1);
@@ -2821,12 +2833,12 @@ mod tests_reask {
         {
             let gens = service.generations.lock().unwrap();
             assert_eq!(gens.len(), 1, "el poll creó entradas de generación");
-            let estado = gens
+            let state = gens
                 .get(&(1000, CONNECT.to_string(), "camera".to_string()))
                 .unwrap();
-            assert_eq!((estado.valor, estado.pendientes), (1, 1));
+            assert_eq!((state.valor, state.pendientes), (1, 1));
         }
-        drop(guarda);
+        drop(guard);
         assert_eq!(service.generations.lock().unwrap().len(), 0);
     }
 
@@ -2838,10 +2850,10 @@ mod tests_reask {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
         con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
-        let _retenido = service.write_lock.lock().await;
+        let _held = service.write_lock.lock().await;
 
         let r = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            leer(&service, CONNECT, "camera")
+            read(&service, CONNECT, "camera")
         })
         .await
         .expect("la lectura esperó el write_lock");
