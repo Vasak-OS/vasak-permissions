@@ -1108,6 +1108,18 @@ impl PermissionService {
         // transporta la pregunta.
         check_resource(&resource_id, &subject.binary_path())?;
 
+        // Un recurso acotado a un único consumidor —hoy `input`— sólo lo puede
+        // originar su requester directo, que siempre llega por `CheckPermission`
+        // (vasak-connect, decisión #4). La vía delegada permitiría a un delegado
+        // admitido disparar el diálogo de consentimiento apuntando al PID real
+        // del requester y front-runear la decisión que éste reusa, violando el
+        // invariante de consumidor único. Se niega sin diálogo.
+        if vasak_permissions_protocol::is_sole_requester_resource(&resource_id) {
+            return Err(FdoError::AccessDenied(format!(
+                "'{resource_id}' sólo lo pide su consumidor directo, no por delegación"
+            )));
+        }
+
         self.decide(connection, &subject, &resource_id, detail)
             .await
     }

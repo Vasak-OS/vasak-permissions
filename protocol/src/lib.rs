@@ -350,6 +350,15 @@ fn sole_requester_allows(binary_path: &str, resource_id: &str) -> Option<bool> {
     Some(is_sole_requester(requester, binary_path, match_by_name))
 }
 
+/// Si `resource_id` es un recurso acotado a un único consumidor —hoy sólo
+/// `input`— y, por lo tanto, únicamente su requester directo debe originar su
+/// consentimiento. Pensado para cerrar la vía delegada en el demonio.
+pub fn is_sole_requester_resource(resource_id: &str) -> bool {
+    RESOURCE_SOLE_REQUESTER
+        .iter()
+        .any(|(r, _)| *r == resource_id)
+}
+
 /// La comparación pura de [`sole_requester_allows`]: ruta exacta y, sólo si
 /// `match_by_name`, también por nombre de archivo. Separada para poder probar
 /// el límite sin depender del entorno global del proceso.
