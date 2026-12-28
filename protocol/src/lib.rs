@@ -315,9 +315,68 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
     ),
 ];
 
+/// Recursos que sólo un consumidor del sistema puede pedir.
+///
+/// Al revés que [`SCOPED_BINARIES`], que acota un binario a un conjunto de
+/// recursos, esto acota un recurso a un **único** binario: hoy `input` —el
+/// control del puntero del KVM—, que sólo consulta `vasak-connect`
+/// (decisión #4). Cualquier otro caller queda rechazado sin abrir el diálogo
+/// de consentimiento, igual que un binario acotado que pide algo fuera de su
+/// alcance.
+///
+/// La identidad es la ruta del ejecutable fijada desde `/proc`, exactamente
+/// como las claves de [`SCOPED_BINARIES`]: la ruta absoluta bajo `/usr/bin`.
+const RESOURCE_SOLE_REQUESTER: [(&str, &str); 1] = [("input", "/usr/bin/vasak-connect")];
+
+/// Si `binary_path` es el único requester autorizado de `resource_id`, cuando
+/// ese recurso está acotado a un único consumidor. `None` si el recurso no
+/// figura en [`RESOURCE_SOLE_REQUESTER`].
+///
+/// En compilaciones de depuración se empareja además por nombre de archivo
+/// bajo `VASAK_PERMISSIONS_TEST_ROOT`, para poder ejercitar el límite desde una
+/// copia de trabajo sin instalar nada, igual que [`scope_of`] e [`is_delegate`].
+/// Queda fuera de release por completo: en release el match es exacto contra la
+/// ruta absoluta.
+fn sole_requester_allows(binary_path: &str, resource_id: &str) -> Option<bool> {
+    let (_, requester) = RESOURCE_SOLE_REQUESTER
+        .iter()
+        .find(|(resource, _)| *resource == resource_id)?;
+
+    #[cfg(debug_assertions)]
+    let match_by_name = std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_some();
+    #[cfg(not(debug_assertions))]
+    let match_by_name = false;
+
+    Some(is_sole_requester(requester, binary_path, match_by_name))
+}
+
+/// Si `resource_id` es un recurso acotado a un único consumidor —hoy sólo
+/// `input`— y, por lo tanto, únicamente su requester directo debe originar su
+/// consentimiento. Pensado para cerrar la vía delegada en el demonio.
+pub fn is_sole_requester_resource(resource_id: &str) -> bool {
+    RESOURCE_SOLE_REQUESTER
+        .iter()
+        .any(|(r, _)| *r == resource_id)
+}
+
+/// La comparación pura de [`sole_requester_allows`]: ruta exacta y, sólo si
+/// `match_by_name`, también por nombre de archivo. Separada para poder probar
+/// el límite sin depender del entorno global del proceso.
+fn is_sole_requester(requester: &str, binary_path: &str, match_by_name: bool) -> bool {
+    requester == binary_path
+        || (match_by_name
+            && std::path::Path::new(requester).file_name()
+                == std::path::Path::new(binary_path).file_name())
+}
+
 /// Si `binary_path` puede llegar a pedir `resource_id`.
 ///
-/// Verdadero para todo lo que no esté en la lista: ver arriba por qué.
+/// El orden de decisión es: primero `network`, que siempre se permite (el
+/// kill-switch no es una capacidad acotada por alcance); después
+/// [`sole_requester_allows`], que para un recurso acotado a un único consumidor
+/// —hoy `input`, atado a `/usr/bin/vasak-connect`— niega a cualquier otro caller
+/// sin diálogo; y recién entonces [`scope_of`], donde un binario con alcance
+/// declarado queda limitado a él y uno sin alcance pasa (ver arriba por qué).
 pub fn may_request(binary_path: &str, resource_id: &str) -> bool {
     // El kill-switch de red queda fuera del acotado por alcance: no es una
     // capacidad que la aplicación declare (como `account.*`/`store.*`), sino una
@@ -327,6 +386,13 @@ pub fn may_request(binary_path: &str, resource_id: &str) -> bool {
     // fuera de alcance.
     if resource_id == "network" {
         return true;
+    }
+    // Un recurso acotado a un único consumidor —hoy `input`, control del puntero
+    // del KVM, que sólo pide `vasak-connect` (decisión #4)— no cae en el default
+    // permisivo del `match` de abajo: fuera de su requester se niega sin diálogo.
+    // El resto de los recursos siguen el camino de siempre.
+    if let Some(allowed) = sole_requester_allows(binary_path, resource_id) {
+        return allowed;
     }
     match scope_of(binary_path) {
         Some(scope) => scope.contains(&resource_id),
@@ -530,6 +596,31 @@ pub enum Resource {
     Location,
     /// Reading the keyboard globally: keyloggers and global shortcuts alike.
     InputCapture,
+    /// Inyectar eventos de **puntero** en la sesión: mover el puntero, hacer
+    /// clic y scrollear, como si lo hiciera la propia persona. El teclado queda
+    /// para un segundo corte y **requerirá su propio consentimiento**: este
+    /// permiso, y el diálogo que lo concede, son sólo del puntero y no autorizan
+    /// teclear.
+    ///
+    /// Comparte la clase —entrada— de [`Resource::InputCapture`] pero es su
+    /// reverso y no se confunden ni en el id (`input` contra `input-capture`)
+    /// ni en el diálogo: `input-capture` **lee** el teclado; `input` **escribe**
+    /// eventos de puntero.
+    ///
+    /// Lo pide `vasak-connect` para el KVM (teléfono→PC, vasak-connect#27):
+    /// cuando el teléfono pareado manda un evento de puntero, el daemon
+    /// **consulta** este permiso antes de inyectarlo y respeta la respuesta,
+    /// igual que ya hace con la cámara del teléfono. Es un binario del sistema
+    /// sin perfil que lo limite, así que `is_enforceable` es falso: el corte
+    /// duro lo pone el filtro de globales de Wayfire, que sólo le entrega los
+    /// protocolos de entrada virtual a `vasak-connect` (la otra puerta de la
+    /// decisión 4). Este permiso es la **decisión global** de la persona —el
+    /// teléfono puede o no controlar el puntero—, revocable desde Privacidad y
+    /// seguridad; el corte fino **por dispositivo** no vive acá, lo lleva
+    /// `vasak-connect` con el estado de pareo de cada teléfono. Como la cámara,
+    /// negarlo cambia algo (`decision_has_effect`): el daemon lo consulta, así
+    /// que el interruptor se mueve y se guarda.
+    Input,
     /// El egreso de red por `connect()` de una aplicación.
     ///
     /// A diferencia del resto, no es una capacidad que la aplicación **pida**:
@@ -711,6 +802,10 @@ impl Resource {
                 | Resource::Files
                 | Resource::Web
                 | Resource::SecondScreen
+                // `input` lo consulta `vasak-connect` antes de inyectar entrada
+                // del teléfono pareado, así que negarlo corta esa inyección y
+                // permitirlo la abre: la decisión tiene efecto, como la cámara.
+                | Resource::Input
         )
     }
 
@@ -750,6 +845,7 @@ impl Resource {
             Resource::SecondScreen => "second-screen".into(),
             Resource::Location => "location".into(),
             Resource::InputCapture => "input-capture".into(),
+            Resource::Input => "input".into(),
             Resource::Credentials => "credentials".into(),
             Resource::Network => "network".into(),
             Resource::Files => "files".into(),
@@ -774,6 +870,7 @@ impl Resource {
             "second-screen" => Some(Resource::SecondScreen),
             "location" => Some(Resource::Location),
             "input-capture" => Some(Resource::InputCapture),
+            "input" => Some(Resource::Input),
             "credentials" => Some(Resource::Credentials),
             "network" => Some(Resource::Network),
             "files" => Some(Resource::Files),
@@ -1255,6 +1352,7 @@ mod tests {
             Resource::SecondScreen,
             Resource::Location,
             Resource::InputCapture,
+            Resource::Input,
             Resource::Network,
             Resource::Files,
             Resource::Web,
@@ -1277,6 +1375,21 @@ mod tests {
                 "id {id} did not round-trip"
             );
         }
+    }
+
+    /// `input` inyecta eventos de puntero (KVM del teléfono); `input-capture`
+    /// lee el teclado. Son recursos distintos y sus ids no se pueden pisar ni
+    /// confundir por prefijo: si `from_id` los mezclara, negar uno cortaría el otro.
+    #[test]
+    fn input_no_se_confunde_con_input_capture() {
+        assert_eq!(Resource::from_id("input"), Some(Resource::Input));
+        assert_eq!(Resource::Input.as_id(), "input");
+        assert_eq!(
+            Resource::from_id("input-capture"),
+            Some(Resource::InputCapture)
+        );
+        assert_ne!(Resource::Input.as_id(), Resource::InputCapture.as_id());
+        assert_ne!(Resource::Input, Resource::InputCapture);
     }
 
     #[test]
@@ -1467,6 +1580,85 @@ mod enforcement_tests {
         assert!(Resource::Camera.decision_has_effect());
         assert!(Resource::Microphone.decision_has_effect());
         assert!(Resource::Account(AccountResource::Email).decision_has_effect());
+    }
+
+    /// El KVM consulta `input` antes de inyectar: decidirlo corta o abre la
+    /// inyección, así que el interruptor tiene que poder moverse. Sin esto,
+    /// `check_resource` lo rechaza con NotSupported y la decisión no se guarda.
+    #[test]
+    fn decidir_input_tiene_efecto_pero_no_es_aplicable_por_perfil() {
+        assert!(Resource::Input.decision_has_effect());
+        assert!(Resource::Input.decision_has_effect_for("/usr/bin/vasak-connect"));
+        // Binario del sistema sin perfil que lo limite: el corte duro lo pone
+        // el filtro de globales de Wayfire, no un perfil.
+        assert!(!Resource::Input.is_enforceable());
+    }
+
+    /// `vasak-connect` no tiene alcance declarado: puede pedir `input`.
+    #[test]
+    fn vasak_connect_puede_pedir_input() {
+        assert!(may_request("/usr/bin/vasak-connect", "input"));
+    }
+
+    /// `input` es el control del puntero del KVM: sólo lo pide `vasak-connect`.
+    /// Un binario cualquiera, sin alcance declarado, no puede pedirlo aunque el
+    /// default de `may_request` sea permisivo con lo que no figura en la lista.
+    #[test]
+    fn un_binario_sin_alcance_que_no_es_connect_no_puede_pedir_input() {
+        let caller = "/home/x/navegador.AppImage";
+        assert!(
+            scope_of(caller).is_none(),
+            "el caso exige un binario sin alcance"
+        );
+        assert!(!may_request(caller, "input"));
+    }
+
+    /// El ataque principal: un binario que se llama `vasak-connect` pero vive en
+    /// otra carpeta. En release el límite es la ruta exacta, así que no puede
+    /// pedir `input`. Se prueba la comparación pura con el emparejamiento por
+    /// nombre apagado (lo que es en release), sin tocar el entorno global.
+    #[test]
+    fn un_vasak_connect_falso_fuera_de_usr_bin_no_es_el_requester_de_input() {
+        for falso in [
+            "/tmp/vasak-connect",
+            "/home/x/vasak-connect",
+            "/usr/local/bin/vasak-connect",
+        ] {
+            assert!(
+                !is_sole_requester("/usr/bin/vasak-connect", falso, false),
+                "{falso} no debe pasar por el nombre"
+            );
+        }
+        assert!(is_sole_requester(
+            "/usr/bin/vasak-connect",
+            "/usr/bin/vasak-connect",
+            false
+        ));
+        // Sólo la variante de depuración empareja por nombre.
+        assert!(is_sole_requester(
+            "/usr/bin/vasak-connect",
+            "/tmp/vasak-connect",
+            true
+        ));
+    }
+
+    /// La misma frontera de punta a punta por `may_request`: sólo corre si el
+    /// entorno global de pruebas no está seteado (en release el emparejamiento
+    /// por nombre ni existe).
+    #[test]
+    fn may_request_niega_input_a_un_vasak_connect_falso() {
+        if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_some() {
+            return;
+        }
+        assert!(!may_request("/tmp/vasak-connect", "input"));
+        assert!(!may_request("/home/x/vasak-connect", "input"));
+    }
+
+    /// La tabla de requester único no sobre-restringe: el mismo binario sin
+    /// alcance sigue pudiendo pedir los demás recursos.
+    #[test]
+    fn un_binario_sin_alcance_sigue_pudiendo_pedir_camera() {
+        assert!(may_request("/home/x/navegador.AppImage", "camera"));
     }
 
     /// Y lo que sigue sin control no: guardar una decisión que no cambia nada

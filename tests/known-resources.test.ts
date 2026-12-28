@@ -66,6 +66,18 @@ describe('los recursos que el diálogo conoce', () => {
 		}
 	});
 
+	test('incluyen input (control del puntero del teléfono), distinto de input-capture', () => {
+		expect(KNOWN_RESOURCES as readonly string[]).toContain('input');
+		expect(isKnownResource('input')).toBe(true);
+		expect(isKnownResource('input-capture')).toBe(true);
+		expect(isKnownResource('inputs')).toBe(false);
+		for (const language of LANGUAGES) {
+			const input = catalog(language).resources.input;
+			expect(input?.title, `${language}.yml: input.title`).toContain('{0}');
+			expect(input?.explanation, `${language}.yml: input.explanation`).toBeString();
+		}
+	});
+
 	test('incluyen la segunda pantalla, con sus textos en los dos idiomas', () => {
 		expect(KNOWN_RESOURCES as readonly string[]).toContain('second-screen');
 		expect(isKnownResource('second-screen')).toBe(true);
