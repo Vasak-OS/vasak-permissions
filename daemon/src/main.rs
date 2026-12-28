@@ -403,7 +403,7 @@ impl PermissionService {
     /// para `(uid, ejecutable, recurso)`. No abre diálogo, no anota ni audita, y
     /// no toca `generations` ni `write_lock`. Aparte del método para poder
     /// probar esa ausencia de efectos sin un bus.
-    fn leer_decision_propia(
+    fn read_own_decision(
         &self,
         uid: u32,
         binary_path: &str,
@@ -1240,11 +1240,11 @@ impl PermissionService {
         //
         // Invariante: este método es sólo `caller_of` + delegar, nada en el medio.
         // Toda la lógica —y la garantía de «no deja rastro»— vive en
-        // `leer_decision_propia`, que es lo que cubren las pruebas. Agregar acá un
+        // `read_own_decision`, que es lo que cubren las pruebas. Agregar acá un
         // efecto (auditar, `observed_block`, escribir el almacén) rompería esa
         // garantía sin que ninguna prueba de comportamiento lo cace: no se hace.
         let caller = caller_of(connection, &header).await?;
-        self.leer_decision_propia(caller.uid, &caller.binary_path(), &resource_id)
+        self.read_own_decision(caller.uid, &caller.binary_path(), &resource_id)
     }
 
     /// Everything decided for the calling user, as JSON, for the settings
@@ -2663,7 +2663,7 @@ mod tests_reask {
 
     fn leer(service: &PermissionService, binary: &str, resource: &str) -> String {
         service
-            .leer_decision_propia(1000, binary, resource)
+            .read_own_decision(1000, binary, resource)
             .expect("la lectura tiene que contestar")
     }
 
@@ -2690,9 +2690,7 @@ mod tests_reask {
         con_decision(&service, 1000, CONNECT, "camera", Decision::Allowed);
 
         assert_eq!(
-            service
-                .leer_decision_propia(1001, CONNECT, "camera")
-                .unwrap(),
+            service.read_own_decision(1001, CONNECT, "camera").unwrap(),
             "unknown",
             "otro usuario no hereda la decisión"
         );
@@ -2711,7 +2709,7 @@ mod tests_reask {
         let service = servicio_con_almacen(&dir);
 
         assert!(service
-            .leer_decision_propia(1000, CONNECT, "no-existe")
+            .read_own_decision(1000, CONNECT, "no-existe")
             .is_err());
     }
 

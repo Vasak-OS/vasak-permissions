@@ -69,6 +69,11 @@ pub const QUERY_PERMISSION_FOR_METHOD: &str = "QueryPermissionFor";
 /// para leer por otro proceso está `QueryPermissionFor`, acotado a delegados.
 /// Una prueba del demonio comprueba que la interfaz exporte este nombre con esa
 /// firma.
+///
+/// Falla cerrando, y el consumidor también debe hacerlo: el método responde
+/// `Failed` si no puede leer la política (almacén corrupto), así que `vasak-connect`
+/// trata **cualquier error de D-Bus** —no sólo un `unknown`— como `denied`. Ni un
+/// fallo del almacén ni uno del bus pueden saldar en un acceso concedido.
 pub const QUERY_PERMISSION_METHOD: &str = "QueryPermission";
 
 /// El método con el que una aplicación se vuelve a pedir **a sí misma** un

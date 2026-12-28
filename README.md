@@ -142,6 +142,7 @@ El servicio expone la interfaz `org.vasak.Permissions` en el bus de sesión:
 | Método | Descripción |
 |--------|-------------|
 | `CheckPermission(resource_id, detail)` | Verifica/consulta permiso, pregunta al usuario si es primera vez |
+| `QueryPermission(resource_id)` | Lectura sin preguntar de la decisión propia (identidad por el llamante) |
 | `QueryPermissionFor(pid, start_time, resource_id)` | Consulta decisión guardada sin preguntar (para portal) |
 | `SetPermission(binary_path, resource_id, allowed)` | Cambia permiso desde vasak-settings (requiere polkit) |
 | `ForgetPermission(binary_path)` | Olvida decisión guardada |
@@ -258,7 +259,7 @@ cargo test --locked -- --ignored
 
 | Interfaz | Métodos / Señales / Propiedades | Descripción |
 |----------|----------------------------------|-------------|
-| `org.vasak.Permissions` | `CheckPermission`, `QueryPermissionFor`, `SetPermission`, `ForgetPermission`, `ListPermissions`, `AllowBlocked`, `ListBlocked`, `ListAllowed`, `RevokeBlocked`, `RegisterAgent` | Gestión completa de permisos |
+| `org.vasak.Permissions` | `CheckPermission`, `QueryPermission`, `QueryPermissionFor`, `SetPermission`, `ForgetPermission`, `ListPermissions`, `AllowBlocked`, `ListBlocked`, `ListAllowed`, `RevokeBlocked`, `RegisterAgent` | Gestión completa de permisos |
 
 ### Puntos de extensión
 
