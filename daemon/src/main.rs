@@ -1039,15 +1039,19 @@ impl PermissionService {
             }
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
         }
-        // La regla quedó persistida: se avisa en vivo (#4), igual que
-        // `set_permission`. Una regla de bloqueo por dominio es un control de egreso
-        // de red, así que se avisa con el recurso `network` —el mismo que emite el
-        // interruptor de red (`SetPermission("network")`)—. Es un «refrescá»: el
-        // suscriptor re-consulta; la señal no puede cargar el dominio (viaja por el
-        // bus del sistema y lo vería cualquiera, como el resto de esta señal).
-        Self::avisar_cambio(connection, uid, "network", &Ok(())).await;
         self.sincronizar_dominio(uid, binary_path, domain, blocked)
             .await;
+        // La regla quedó persistida y aplicada al cortafuegos: recién ahora se avisa
+        // en vivo (#4), igual que `set_permission` y `guardar_red` (que emiten tras
+        // sincronizar). Si el aviso saliera antes del `sincronizar_dominio`, el
+        // suscriptor (`vasak-connect`) re-consultaría con el cortafuegos todavía sin
+        // resincronizar y leería estado viejo. Una regla de bloqueo por dominio es un
+        // control de egreso de red, así que se avisa con el recurso `network` —el
+        // mismo que emite el interruptor de red (`SetPermission("network")`)—. Es un
+        // «refrescá»: el suscriptor re-consulta; la señal no puede cargar el dominio
+        // (viaja por el bus del sistema y lo vería cualquiera, como el resto de esta
+        // señal).
+        Self::avisar_cambio(connection, uid, "network", &Ok(())).await;
         Ok(())
     }
 
@@ -1688,17 +1692,25 @@ impl PermissionService {
     /// El daemon de `vasak-connect` la usa para cortar la inyección del teléfono en
     /// cuanto se revoca el recurso maestro `input` (#4).
     ///
-    /// Cubre **todo** cambio de permiso persistido, no sólo el de `SetPermission`:
-    /// se emite tras guardar con éxito en cada vía que muta una decisión —fijar
-    /// desde Configuración (`SetPermission`), olvidar un programa entero
-    /// (`ForgetPermission`, un aviso por recurso que tenía decisión), volver a pedir
-    /// un recurso (`RequestAgain`), la respuesta de un diálogo `Unknown` →
+    /// Cubre **todo** cambio hecho por los métodos del servicio de permisos, no sólo
+    /// el de `SetPermission`: se emite tras guardar con éxito en cada vía que muta una
+    /// decisión —fijar desde Configuración (`SetPermission`), olvidar un programa
+    /// entero (`ForgetPermission`, un aviso por recurso que tenía decisión), volver a
+    /// pedir un recurso (`RequestAgain`), la respuesta de un diálogo `Unknown` →
     /// permitido/denegado (`CheckPermission`), la decisión del portal
-    /// (`RecordPortalDecision`) y una regla de bloqueo por dominio (`SetDomainRule`,
-    /// con el recurso `network`)—. Si la persistencia falla, no se emite: no hay
-    /// cambio que refrescar. Un camino que no cambia el veredicto ya guardado no
-    /// avisa (p.ej. un diálogo cuya respuesta quedó superseded, o una regla que ya
-    /// estaba como se pedía).
+    /// (`RecordPortalDecision`) y una regla de bloqueo por dominio (`SetDomainRule`)—.
+    /// El recurso `network` cubre tanto el interruptor maestro de red
+    /// (`SetPermission("network")`) como las reglas por dominio (`SetDomainRule`):
+    /// ambas se avisan con ese mismo `resource_id`. Si la persistencia falla, no se
+    /// emite: no hay cambio que refrescar. Un camino que no cambia el veredicto ya
+    /// guardado no avisa (p.ej. un diálogo cuya respuesta quedó superseded, o una
+    /// regla que ya estaba como se pedía).
+    ///
+    /// **No** cubre los bloqueos **observados** por el audit: cuando un analizador ve
+    /// que el kernel cortó un acceso, persiste `Unknown` → `Denied`
+    /// (`record_observed_block`) sin emitir esta señal. Esa transición sólo
+    /// restringe —un consumidor que todavía tenía `Unknown` ya deniega o pregunta—,
+    /// así que no abre nada que haga falta refrescar en vivo; no es fail-open.
     ///
     /// Lleva **sólo** el uid y el `resource_id` que cambió; nunca `binary_path` ni
     /// la decisión. La señal viaja por el bus del sistema y se entrega a cualquiera,
