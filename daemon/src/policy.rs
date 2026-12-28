@@ -74,13 +74,22 @@ impl UserPolicy {
     /// un detalle contable — decide si la pantalla puede ofrecer cambiarla,
     /// porque un programa que pregunta respeta la respuesta aunque ningún
     /// perfil lo limite.
+    ///
+    /// Devuelve si la **decisión efectiva** de este recurso cambió: el veredicto
+    /// que leería [`Self::decision`] (y con él `CheckPermission`) antes vs.
+    /// después. Un recurso sin decisión previa vale `Unknown`, así que anotar la
+    /// primera decisión cuenta como cambio. Re-anotar el mismo `Decision` no
+    /// cambia nada aunque se refresquen `display_name`, `provenance` o `asks`:
+    /// esos campos no alteran el veredicto. Sirve para que el llamante avise en
+    /// vivo (`PermissionChanged`) sólo cuando hay algo que refrescar; quien no lo
+    /// use puede ignorarlo.
     pub fn record(
         &mut self,
         application: &Application,
         resource_id: &str,
         decision: Decision,
         pregunto: bool,
-    ) {
+    ) -> bool {
         let entry = self
             .applications
             .entry(application.binary_path.clone())
@@ -100,10 +109,13 @@ impl UserPolicy {
         // se le fije la decisión desde la pantalla no lo convierte en otra cosa.
         entry.asks = entry.asks || pregunto;
 
-        entry.decisions.insert(resource_id.to_string(), decision);
+        let previa = entry.decisions.insert(resource_id.to_string(), decision);
         // Una decisión explícita —diálogo o Configuración— supersede cualquier bloqueo
         // observado previo: deja de ser procedencia observada.
         entry.observed_blocks.remove(resource_id);
+
+        // El veredicto efectivo previo: sin decisión guardada era `Unknown`.
+        previa.unwrap_or(Decision::Unknown) != decision
     }
 
     /// Anota un bloqueo OBSERVADO por el audit: `Denied` + marca de procedencia observada.

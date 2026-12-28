@@ -806,23 +806,28 @@ impl PermissionService {
         uid: u32,
         binary_path: String,
         allowed: bool,
-    ) -> zbus::fdo::Result<()> {
-        {
+    ) -> zbus::fdo::Result<bool> {
+        // Devuelve si la decisión de red cambió, para que `set_permission` avise
+        // en vivo sólo cuando hay algo que refrescar. La resincronización del
+        // cortafuegos corre igual, cambie o no la decisión: el mapa de pids vivos
+        // se reconcilia siempre, como la reconciliación de AppArmor en la otra vía.
+        let cambió = {
             let _guard = self.write_lock.lock().await;
             let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
             // Descrito por la ruta que se administra, no por el llamante: la
             // pantalla edita la entrada de otro programa.
             let application = identity::describe_path(&binary_path);
-            policy.record(
+            let cambió = policy.record(
                 &application,
                 "network",
                 Decision::from_answer(allowed),
                 false,
             );
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
-        }
+            cambió
+        };
         self.sincronizar_red(uid, binary_path, !allowed).await;
-        Ok(())
+        Ok(cambió)
     }
 
     /// Lleva un cambio de decisión al perfil de AppArmor y lo persiste.
@@ -1414,45 +1419,69 @@ impl PermissionService {
         // podido guardar la decisión. O sea que sin esta rama el interruptor de
         // la pantalla fallaría siempre, que es justo lo que este cambio existe
         // para arreglar.
-        // Persiste el cambio por la vía que corresponda al recurso y captura el
-        // resultado. Cada rama deja la política guardada; la señal
-        // `PermissionChanged` se emite una sola vez al final, recién cuando el
-        // cambio quedó en disco, sea cual sea la vía.
-        let resultado = if vasak_permissions_protocol::is_portal_key(&binary_path) {
-            policy.record(
-                &application,
-                &resource_id,
-                Decision::from_answer(allowed),
-                true,
-            );
-            self.store
-                .save(caller.uid, &policy)
-                .map_err(FdoError::Failed)
-        } else if resource_id == "network" {
-            // La red la hace cumplir el cortafuegos eBPF, no un perfil de
-            // AppArmor: se guarda la política y se resincroniza el mapa con los
-            // pids vivos de ese ejecutable. Se suelta el candado de escritura
-            // antes, porque `guardar_red` lo vuelve a tomar. La lógica está
-            // aparte para poder probarla sin un bus.
-            drop(_guard);
-            self.guardar_red(caller.uid, binary_path, allowed).await
-        } else {
-            // `false`: esto es la pantalla fijando una decisión, no el programa
-            // preguntando. Si ya era de los que preguntan, `record` lo conserva.
-            policy.record(
-                &application,
-                &resource_id,
-                Decision::from_answer(allowed),
-                false,
-            );
-            let ahora = excepcion::permitidos_de(&policy, &binary_path);
-            self.reconciliar_excepcion(caller.uid, &binary_path, &resource_id, &policy, &ahora)
-                .await
-        };
+        // Persiste el cambio por la vía que corresponda al recurso y captura dos
+        // cosas: el `resultado` que el método devuelve, y si la decisión efectiva
+        // de veras cambió (`cambió`). Cada rama deja la política guardada y
+        // reconcilia su lado del sistema (AppArmor o el cortafuegos) SIEMPRE; la
+        // señal `PermissionChanged` se emite una sola vez al final, y sólo cuando
+        // el cambio quedó en disco **y** movió el veredicto —re-fijar el mismo
+        // valor guardado no avisa, igual que los demás caminos del servicio.
+        let (cambió, resultado): (bool, zbus::fdo::Result<()>) =
+            if vasak_permissions_protocol::is_portal_key(&binary_path) {
+                let cambió = policy.record(
+                    &application,
+                    &resource_id,
+                    Decision::from_answer(allowed),
+                    true,
+                );
+                (
+                    cambió,
+                    self.store
+                        .save(caller.uid, &policy)
+                        .map_err(FdoError::Failed),
+                )
+            } else if resource_id == "network" {
+                // La red la hace cumplir el cortafuegos eBPF, no un perfil de
+                // AppArmor: se guarda la política y se resincroniza el mapa con los
+                // pids vivos de ese ejecutable. Se suelta el candado de escritura
+                // antes, porque `guardar_red` lo vuelve a tomar. La lógica está
+                // aparte para poder probarla sin un bus; devuelve si la decisión
+                // cambió.
+                drop(_guard);
+                match self.guardar_red(caller.uid, binary_path, allowed).await {
+                    Ok(cambió) => (cambió, Ok(())),
+                    Err(e) => (false, Err(e)),
+                }
+            } else {
+                // `false`: esto es la pantalla fijando una decisión, no el programa
+                // preguntando. Si ya era de los que preguntan, `record` lo conserva.
+                let cambió = policy.record(
+                    &application,
+                    &resource_id,
+                    Decision::from_answer(allowed),
+                    false,
+                );
+                let ahora = excepcion::permitidos_de(&policy, &binary_path);
+                (
+                    cambió,
+                    self.reconciliar_excepcion(
+                        caller.uid,
+                        &binary_path,
+                        &resource_id,
+                        &policy,
+                        &ahora,
+                    )
+                    .await,
+                )
+            };
 
         // Avisa en vivo de un cambio exitoso —concesión o revocación—, ya
-        // persistido (ver `avisar_cambio`). Nunca cambia el resultado del método.
-        Self::avisar_cambio(connection, caller.uid, &resource_id, &resultado).await;
+        // persistido (ver `avisar_cambio`), y sólo si movió el veredicto: re-fijar
+        // el mismo valor no refresca nada en el suscriptor. `avisar_cambio` ya no
+        // emite si `resultado` es `Err`. Nunca cambia el resultado del método.
+        if cambió {
+            Self::avisar_cambio(connection, caller.uid, &resource_id, &resultado).await;
+        }
 
         resultado
     }
@@ -1604,7 +1633,7 @@ impl PermissionService {
         // `true`: el portal pregunta antes de entregar el recurso y respeta la
         // respuesta, que es lo que este campo quiere decir. Sin él la pantalla
         // mostraría el interruptor apagado por no tener perfil que lo sostenga.
-        policy.record(
+        let cambió = policy.record(
             &application,
             &resource_id,
             Decision::from_answer(allowed),
@@ -1615,9 +1644,13 @@ impl PermissionService {
             .map_err(FdoError::Failed)?;
 
         // La decisión del portal quedó persistida: se avisa en vivo igual que
-        // `set_permission` (ver `avisar_cambio`). Lleva el uid del usuario cuya
-        // política se tocó —el del agente, que corre por ese usuario—.
-        Self::avisar_cambio(connection, caller.uid, &resource_id, &Ok(())).await;
+        // `set_permission` (ver `avisar_cambio`), y sólo si movió el veredicto —
+        // re-anotar la misma respuesta no refresca nada en el suscriptor. Lleva el
+        // uid del usuario cuya política se tocó —el del agente, que corre por ese
+        // usuario—.
+        if cambió {
+            Self::avisar_cambio(connection, caller.uid, &resource_id, &Ok(())).await;
+        }
 
         tracing::info!(
             "Portal: '{resource_id}' {} para {app_id}",
@@ -1693,18 +1726,26 @@ impl PermissionService {
     /// cuanto se revoca el recurso maestro `input` (#4).
     ///
     /// Cubre **todo** cambio hecho por los métodos del servicio de permisos, no sólo
-    /// el de `SetPermission`: se emite tras guardar con éxito en cada vía que muta una
-    /// decisión —fijar desde Configuración (`SetPermission`), olvidar un programa
-    /// entero (`ForgetPermission`, un aviso por recurso que tenía decisión), volver a
-    /// pedir un recurso (`RequestAgain`), la respuesta de un diálogo `Unknown` →
-    /// permitido/denegado (`CheckPermission`), la decisión del portal
-    /// (`RecordPortalDecision`) y una regla de bloqueo por dominio (`SetDomainRule`)—.
-    /// El recurso `network` cubre tanto el interruptor maestro de red
-    /// (`SetPermission("network")`) como las reglas por dominio (`SetDomainRule`):
-    /// ambas se avisan con ese mismo `resource_id`. Si la persistencia falla, no se
-    /// emite: no hay cambio que refrescar. Un camino que no cambia el veredicto ya
-    /// guardado no avisa (p.ej. un diálogo cuya respuesta quedó superseded, o una
-    /// regla que ya estaba como se pedía).
+    /// el de `SetPermission`: se emite tras guardar con éxito, y **sólo cuando la
+    /// decisión efectiva cambió**, en cada vía que muta una decisión —fijar desde
+    /// Configuración (`SetPermission`), olvidar un programa entero (`ForgetPermission`,
+    /// un aviso por recurso que tenía decisión), volver a pedir un recurso
+    /// (`RequestAgain`), la respuesta de un diálogo `Unknown` → permitido/denegado
+    /// (`CheckPermission`), la decisión del portal (`RecordPortalDecision`) y una regla
+    /// de bloqueo por dominio (`SetDomainRule`)—. El recurso `network` cubre tanto el
+    /// interruptor maestro de red (`SetPermission("network")`) como las reglas por
+    /// dominio (`SetDomainRule`): ambas se avisan con ese mismo `resource_id`. Si la
+    /// persistencia falla, no se emite: no hay cambio que refrescar.
+    ///
+    /// Un camino que no cambia el veredicto ya guardado **no avisa**, aunque persista
+    /// con éxito: re-fijar el mismo valor desde Configuración (`SetPermission`,
+    /// incluido el interruptor de red) o re-anotar la misma respuesta del portal
+    /// (`RecordPortalDecision`) no emite, lo mismo que un diálogo cuya respuesta quedó
+    /// superseded o una regla de dominio que ya estaba como se pedía. Lo decide el
+    /// `bool` que [`policy::UserPolicy::record`] y las reglas idempotentes devuelven.
+    /// La reconciliación del lado del sistema —el perfil de AppArmor, el mapa de pids
+    /// del cortafuegos— sí corre en cada persistencia exitosa, cambie o no el
+    /// veredicto; lo único que se gatea es esta señal.
     ///
     /// **No** cubre los bloqueos **observados** por el audit: cuando un analizador ve
     /// que el kernel cortó un acceso, persiste `Unknown` → `Denied`
