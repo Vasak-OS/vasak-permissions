@@ -1187,6 +1187,21 @@ impl PermissionService {
 
         check_resource(&resource_id, &subject.binary_path())?;
 
+        // Un recurso acotado a un único consumidor —hoy `input`— sólo lo lee su
+        // requester directo por `QueryPermission` (vasak-connect, decisión #4),
+        // nunca por delegación, igual que `check_permission_for` lo niega en la
+        // vía que pregunta. Si se admitiera acá, un delegado admitido del mismo
+        // uid podría consultar el `input` del requester real estando `Unknown`:
+        // la rama de abajo llamaría `anotar_y_avisar`, que graba un bloqueo
+        // observado (Denied) sobre el sujeto, y ese bloqueo después corta el
+        // diálogo de consentimiento real del requester —lo honra `decide`—,
+        // dejándolo sin poder decidir. Se niega sin leer ni anotar.
+        if vasak_permissions_protocol::is_sole_requester_resource(&resource_id) {
+            return Err(FdoError::AccessDenied(format!(
+                "'{resource_id}' sólo lo lee su consumidor directo, no por delegación"
+            )));
+        }
+
         // Fuera del alcance declarado no hay nada que leer: es «no», igual que
         // en `decide`, y por el mismo motivo — que el gestor de archivos pida
         // el correo es un fallo o un ataque, no una decisión pendiente.
@@ -4294,6 +4309,171 @@ mod tests_reask {
             texto.contains("org.freedesktop.DBus.Error.AccessDenied"),
             "un delegado pudo originar el consentimiento de `input` por \
              delegación (se esperaba AccessDenied):\n{texto}"
+        );
+    }
+
+    const NOMBRE_DE_LA_PRUEBA_DE_CONSULTA_DELEGADA: &str =
+        "la_consulta_delegada_de_input_se_niega_sin_anotar_un_bloqueo";
+
+    /// `QueryPermissionFor` es de sólo lectura, salvo por una rama: si lo
+    /// consultado está `Unknown`, anota un bloqueo OBSERVADO (`Denied`) sobre el
+    /// sujeto. Para `input`, un delegado admitido del mismo usuario podía así
+    /// apuntar al PID real de vasak-connect y dejarle grabado un bloqueo que
+    /// después corta su diálogo de consentimiento real (lo honra `decide`).
+    ///
+    /// Tiene que valer: la consulta delegada de `input` se niega con
+    /// `AccessDenied` y el almacén queda intacto (sin decisión ni
+    /// `observed_block`); y la de un recurso que no es de consumidor único
+    /// (`camera`) sigue contestando lo decidido. Sin la guarda, la primera
+    /// devolvía `unknown` y dejaba `input` en `Denied` observado.
+    ///
+    /// Mismo andamiaje que la prueba de `CheckPermissionFor`: bus privado de
+    /// verdad, delegado `dbus-send` copiado como `vasak-accounts` y sujeto
+    /// `sleep` copiado como `vasak-connect`, en un hijo con
+    /// `VASAK_PERMISSIONS_TEST_ROOT`.
+    #[tokio::test]
+    async fn la_consulta_delegada_de_input_se_niega_sin_anotar_un_bloqueo() {
+        use std::io::BufRead;
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("VASAK_PERMISSIONS_TEST_ROOT").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let propio = module_path!().split_once("::").unwrap().1;
+            let salida = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{propio}::{NOMBRE_DE_LA_PRUEBA_DE_CONSULTA_DELEGADA}"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("VASAK_PERMISSIONS_TEST_ROOT", dir.path())
+                .output()
+                .unwrap();
+            let texto = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&salida.stdout),
+                String::from_utf8_lossy(&salida.stderr)
+            );
+            assert!(salida.status.success(), "la prueba hija falló:\n{texto}");
+            assert!(texto.contains("1 passed"), "la hija no corrió:\n{texto}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let copiar = |origen: &str, nombre: &str| {
+            let destino = dir.path().join(nombre);
+            std::fs::copy(origen, &destino).unwrap();
+            std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755)).unwrap();
+            destino
+        };
+        let delegado = copiar("/usr/bin/dbus-send", "vasak-accounts");
+        let requester = copiar("/usr/bin/sleep", "vasak-connect");
+
+        let socket = dir.path().join("bus");
+        let config = dir.path().join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>unix:path={}</listen>\
+                 <auth>EXTERNAL</auth><policy context=\"default\">\
+                 <allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                socket.display()
+            ),
+        )
+        .unwrap();
+        let mut bus = std::process::Command::new("dbus-daemon")
+            .args(["--nofork", "--print-address=1", "--config-file"])
+            .arg(&config)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("hace falta dbus-daemon");
+        let mut direccion = String::new();
+        std::io::BufReader::new(bus.stdout.take().unwrap())
+            .read_line(&mut direccion)
+            .unwrap();
+        let direccion = direccion.trim().to_string();
+
+        let mut sujeto = std::process::Command::new(&requester)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = sujeto.id();
+        let inicio = polkit::start_time_of(pid).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let binario = requester.to_string_lossy().to_string();
+
+        // `camera` ya decidida; `input` sin decidir (no figura en el almacén).
+        let servicio = servicio_con_almacen(&dir);
+        con_decision(&servicio, uid, &binario, "camera", Decision::Allowed);
+        let almacen = PolicyStore::at(dir.path().to_path_buf());
+
+        let _conexion = zbus::connection::Builder::address(direccion.as_str())
+            .unwrap()
+            .name(vasak_permissions_protocol::SERVICE_NAME)
+            .unwrap()
+            .serve_at(vasak_permissions_protocol::SERVICE_PATH, servicio)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let consultar = |recurso: &'static str| {
+            let mut orden = tokio::process::Command::new(&delegado);
+            orden
+                .env("DBUS_SESSION_BUS_ADDRESS", &direccion)
+                .arg("--session")
+                .arg("--print-reply")
+                .arg(format!(
+                    "--dest={}",
+                    vasak_permissions_protocol::SERVICE_NAME
+                ))
+                .arg(vasak_permissions_protocol::SERVICE_PATH)
+                .arg(format!(
+                    "{}.QueryPermissionFor",
+                    vasak_permissions_protocol::SERVICE_INTERFACE
+                ))
+                .arg(format!("uint32:{pid}"))
+                .arg(format!("uint64:{inicio}"))
+                .arg(format!("string:{recurso}"));
+            async move {
+                let salida = orden.output().await.unwrap();
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&salida.stdout),
+                    String::from_utf8_lossy(&salida.stderr)
+                )
+            }
+        };
+
+        let sobre_input = consultar("input").await;
+        let sobre_camera = consultar("camera").await;
+
+        let _ = sujeto.kill();
+        let _ = sujeto.wait();
+        let _ = bus.kill();
+        let _ = bus.wait();
+
+        assert!(
+            sobre_input.contains("org.freedesktop.DBus.Error.AccessDenied"),
+            "la consulta delegada de `input` debía negarse con AccessDenied:\n{sobre_input}"
+        );
+        let politica = almacen.load(uid).unwrap();
+        assert_eq!(
+            politica.decision(&binario, "input"),
+            Decision::Unknown,
+            "la consulta delegada dejó una decisión grabada para `input`"
+        );
+        assert!(
+            !politica.is_observed_block(&binario, "input"),
+            "la consulta delegada anotó un bloqueo observado sobre `input` del sujeto"
+        );
+
+        // No se sobre-rechaza: un recurso que no es de consumidor único sigue
+        // contestando lo decidido.
+        assert!(
+            sobre_camera.contains("string \"allowed\""),
+            "la consulta delegada de `camera` debía seguir contestando `allowed`:\n{sobre_camera}"
         );
     }
 }
