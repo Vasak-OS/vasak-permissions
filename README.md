@@ -25,7 +25,7 @@ Gestor de permisos y portales de seguridad.
 
 **Para el usuario:** Control centralizado de qué aplicaciones pueden acceder a recursos sensibles (cámara, micrófono, pantalla, archivos, etc.) mediante una interfaz de diálogos de consentimiento.
 
-**Integración VasakOS:** Expone la interfaz D-Bus `org.vasak.Permissions` para que el portal de escritorio y las aplicaciones consulten y soliciten permisos. Se integra con `vasak-keyring` para almacenamiento seguro de decisiones y con `vasak-accounts` para identidad de aplicaciones.
+**Integración VasakOS:** Expone la interfaz D-Bus `ar.net.vasak.os.Permissions` para que el portal de escritorio y las aplicaciones consulten y soliciten permisos. Se integra con `vasak-keyring` para almacenamiento seguro de decisiones y con `vasak-accounts` para identidad de aplicaciones.
 
 ---
 
@@ -81,7 +81,7 @@ C4Context
     Rel(perms, accounts, "Identidad de aplicaciones")
     Rel(perms, settings, "Lee/escribe configuración")
     Rel(perms, systemd, "Socket-activated via D-Bus")
-    Rel(perms, dbus, "Expone org.vasak.Permissions")
+    Rel(perms, dbus, "Expone ar.net.vasak.os.Permissions")
     Rel(perms, apparmor, "Carga/actualiza perfiles")
     Rel(portal, perms, "Consulta permisos vía D-Bus")
 ```
@@ -137,7 +137,7 @@ cargo run --bin vasak-permissions
 
 ### D-Bus Interface
 
-El servicio expone la interfaz `org.vasak.Permissions` en el bus de sesión:
+El servicio expone la interfaz `ar.net.vasak.os.Permissions` en el bus de sistema:
 
 | Método | Descripción |
 |--------|-------------|
@@ -259,7 +259,7 @@ cargo test --locked -- --ignored
 
 | Interfaz | Métodos / Señales / Propiedades | Descripción |
 |----------|----------------------------------|-------------|
-| `org.vasak.Permissions` | `CheckPermission`, `QueryPermission`, `QueryPermissionFor`, `SetPermission`, `ForgetPermission`, `ListPermissions`, `AllowBlocked`, `ListBlocked`, `ListAllowed`, `RevokeBlocked`, `RegisterAgent` | Gestión completa de permisos |
+| `ar.net.vasak.os.Permissions` | `CheckPermission`, `QueryPermission`, `QueryPermissionFor`, `SetPermission`, `ForgetPermission`, `ListPermissions`, `AllowBlocked`, `ListBlocked`, `ListAllowed`, `RevokeBlocked`, `RegisterAgent` | Gestión completa de permisos |
 
 ### Puntos de extensión
 
