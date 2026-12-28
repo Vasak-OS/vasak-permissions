@@ -310,13 +310,16 @@ impl PermissionService {
         match SignalEmitter::new(connection, SERVICE_PATH) {
             Ok(emisor) => {
                 if let Err(e) = Self::permission_changed(&emisor, uid, resource_id).await {
-                    tracing::debug!(
+                    // `warn`, no `debug`: esta señal es un mecanismo de revocación
+                    // en vivo (#4): si no sale, un consumidor puede seguir creyendo
+                    // que tiene un permiso recién revocado, y eso hay que verlo.
+                    tracing::warn!(
                         "No se pudo emitir PermissionChanged ({SERVICE_INTERFACE}): {e}"
                     );
                 }
             }
             Err(e) => {
-                tracing::debug!("No se pudo armar el emisor de PermissionChanged: {e}");
+                tracing::warn!("No se pudo armar el emisor de PermissionChanged: {e}");
             }
         }
     }
@@ -679,6 +682,15 @@ impl PermissionService {
                     .save(subject.uid, &policy)
                     .map_err(FdoError::Failed)?;
 
+                // La respuesta recién dada lleva el recurso de `Unknown` a
+                // `Allowed`/`Denied`: es un cambio persistido, así que se avisa en
+                // vivo igual que `set_permission` (ver `avisar_cambio`). Es la
+                // única rama de `decide` que CAMBIA la decisión: la de arriba
+                // (`actual != Unknown`) sólo marca que el programa pregunta sin
+                // tocar el veredicto ya guardado por quien lo fijó —que ya avisó—,
+                // y la de generación rancia no guarda nada.
+                Self::avisar_cambio(connection, subject.uid, resource_id, &Ok(())).await;
+
                 Decision::from_answer(answer)
             }
         };
@@ -703,6 +715,7 @@ impl PermissionService {
     /// `Unknown` y vuelva a preguntar.
     async fn reask(
         &self,
+        connection: &Connection,
         uid: u32,
         binary_path: &str,
         resource_id: &str,
@@ -761,6 +774,12 @@ impl PermissionService {
         let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
         if policy.forget_resource(binary_path, resource_id) {
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
+            // Olvidar el recurso lo devolvió a `Unknown`: es un cambio persistido,
+            // así que se avisa en vivo (#4) con el uid del llamante, igual que
+            // `set_permission` (ver `avisar_cambio`). La rama `else` no avisa: ahí
+            // no había decisión que olvidar, el recurso ya estaba en `Unknown` y
+            // nada cambió.
+            Self::avisar_cambio(connection, uid, resource_id, &Ok(())).await;
             tracing::info!(
                 "Re-pedido de '{resource_id}' por {binary_path} (usuario {uid}); \
                  se olvidó la decisión anterior, el próximo chequeo vuelve a preguntar"
@@ -1006,6 +1025,7 @@ impl PermissionService {
     /// pide (no reescribe el archivo ni resincroniza de gusto).
     async fn guardar_dominio(
         &self,
+        connection: &Connection,
         uid: u32,
         binary_path: String,
         domain: String,
@@ -1019,6 +1039,13 @@ impl PermissionService {
             }
             self.store.save(uid, &policy).map_err(FdoError::Failed)?;
         }
+        // La regla quedó persistida: se avisa en vivo (#4), igual que
+        // `set_permission`. Una regla de bloqueo por dominio es un control de egreso
+        // de red, así que se avisa con el recurso `network` —el mismo que emite el
+        // interruptor de red (`SetPermission("network")`)—. Es un «refrescá»: el
+        // suscriptor re-consulta; la señal no puede cargar el dominio (viaja por el
+        // bus del sistema y lo vería cualquiera, como el resto de esta señal).
+        Self::avisar_cambio(connection, uid, "network", &Ok(())).await;
         self.sincronizar_dominio(uid, binary_path, domain, blocked)
             .await;
         Ok(())
@@ -1054,7 +1081,12 @@ impl PermissionService {
     /// `impl` plano, fuera del bloque `#[interface]`, justamente para que no se
     /// exporte como método D-Bus: expuesto, cualquier proceso de sesión podría
     /// revocar permisos de un `uid`/binario a su elección, sin polkit.
-    async fn olvidar_programa(&self, uid: u32, binary_path: &str) -> zbus::fdo::Result<()> {
+    async fn olvidar_programa(
+        &self,
+        connection: &Connection,
+        uid: u32,
+        binary_path: &str,
+    ) -> zbus::fdo::Result<()> {
         let _guard = self.write_lock.lock().await;
         // Olvidar el programa entero también es un reset (#133): sube la
         // generación de todos sus recursos, para que un diálogo abierto de
@@ -1080,6 +1112,15 @@ impl PermissionService {
             excepcion::permitidos_de(&policy, binary_path)
         };
 
+        // Los recursos que TENÍAN una decisión tomada antes de olvidar: de cada uno
+        // hay que avisar en vivo (#4), porque el olvido los devuelve a `Unknown` y
+        // un consumidor que cacheaba la concesión seguiría actuando sobre un permiso
+        // que ya no existe. Se captura ANTES del `forget`, que borra el programa
+        // entero, igual que `tenia_excepcion`. Incluye TODOS los recursos (no sólo
+        // los de hardware del perfil): también red, segunda pantalla, archivos… y,
+        // para una identidad del portal, los que haya decidido por esa vía.
+        let cambiados = policy.decided_resources(binary_path);
+
         policy.forget(binary_path);
 
         // Olvidar deja la política en `Unknown` para todo el programa, pero el
@@ -1099,13 +1140,23 @@ impl PermissionService {
         //
         // Si no tenía ninguna excepción de hardware, no hay perfil que tocar y
         // alcanza con guardar el olvido.
-        if let Some(recurso) = tenia_excepcion.first() {
+        let resultado = if let Some(recurso) = tenia_excepcion.first() {
             let ahora = excepcion::permitidos_de(&policy, binary_path);
-            return self
-                .reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
-                .await;
+            self.reconciliar_excepcion(uid, binary_path, &recurso.as_id(), &policy, &ahora)
+                .await
+        } else {
+            self.store.save(uid, &policy).map_err(FdoError::Failed)
+        };
+
+        // Recién con el olvido ya persistido se avisa, uno por recurso que tenía
+        // decisión. Si la persistencia falló, no se avisa de nada: `avisar_cambio`
+        // mira el `Result` y no emite sobre un cambio que no quedó en disco.
+        if resultado.is_ok() {
+            for recurso in &cambiados {
+                Self::avisar_cambio(connection, uid, recurso, &resultado).await;
+            }
         }
-        self.store.save(uid, &policy).map_err(FdoError::Failed)
+        resultado
     }
 }
 
@@ -1412,7 +1463,8 @@ impl PermissionService {
     ) -> zbus::fdo::Result<()> {
         let caller = caller_of(connection, &header).await?;
         polkit::authorize(connection, &caller).await?;
-        self.olvidar_programa(caller.uid, &binary_path).await
+        self.olvidar_programa(connection, caller.uid, &binary_path)
+            .await
     }
 
     /// Deja que una aplicación vuelva a pedir **su propio** permiso sobre un
@@ -1456,6 +1508,7 @@ impl PermissionService {
     ) -> zbus::fdo::Result<()> {
         let caller = caller_of(connection, &header).await?;
         self.reask(
+            connection,
             caller.uid,
             &caller.binary_path(),
             &resource_id,
@@ -1557,6 +1610,11 @@ impl PermissionService {
             .save(caller.uid, &policy)
             .map_err(FdoError::Failed)?;
 
+        // La decisión del portal quedó persistida: se avisa en vivo igual que
+        // `set_permission` (ver `avisar_cambio`). Lleva el uid del usuario cuya
+        // política se tocó —el del agente, que corre por ese usuario—.
+        Self::avisar_cambio(connection, caller.uid, &resource_id, &Ok(())).await;
+
         tracing::info!(
             "Portal: '{resource_id}' {} para {app_id}",
             if allowed { "permitido" } else { "denegado" }
@@ -1630,6 +1688,18 @@ impl PermissionService {
     /// El daemon de `vasak-connect` la usa para cortar la inyección del teléfono en
     /// cuanto se revoca el recurso maestro `input` (#4).
     ///
+    /// Cubre **todo** cambio de permiso persistido, no sólo el de `SetPermission`:
+    /// se emite tras guardar con éxito en cada vía que muta una decisión —fijar
+    /// desde Configuración (`SetPermission`), olvidar un programa entero
+    /// (`ForgetPermission`, un aviso por recurso que tenía decisión), volver a pedir
+    /// un recurso (`RequestAgain`), la respuesta de un diálogo `Unknown` →
+    /// permitido/denegado (`CheckPermission`), la decisión del portal
+    /// (`RecordPortalDecision`) y una regla de bloqueo por dominio (`SetDomainRule`,
+    /// con el recurso `network`)—. Si la persistencia falla, no se emite: no hay
+    /// cambio que refrescar. Un camino que no cambia el veredicto ya guardado no
+    /// avisa (p.ej. un diálogo cuya respuesta quedó superseded, o una regla que ya
+    /// estaba como se pedía).
+    ///
     /// Lleva **sólo** el uid y el `resource_id` que cambió; nunca `binary_path` ni
     /// la decisión. La señal viaja por el bus del sistema y se entrega a cualquiera,
     /// así que no puede cargar datos sensibles ni el veredicto. Es un «refrescá»: el
@@ -1686,7 +1756,7 @@ impl PermissionService {
         let caller = caller_of(connection, &header).await?;
         polkit::authorize(connection, &caller).await?;
 
-        self.guardar_dominio(caller.uid, binary_path, domain, blocked)
+        self.guardar_dominio(connection, caller.uid, binary_path, domain, blocked)
             .await
     }
 

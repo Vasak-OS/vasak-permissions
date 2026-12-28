@@ -210,6 +210,25 @@ impl UserPolicy {
         removed
     }
 
+    /// Los recursos de un programa que tienen una decisión **tomada** —ni ausente
+    /// ni `Unknown`—. Es lo que un olvido del programa va a devolver a `Unknown`, y
+    /// por lo tanto de lo que hay que avisar en vivo con `PermissionChanged` (#4):
+    /// un consumidor que cacheaba la concesión —`vasak-connect` con `input`, p.ej.—
+    /// tiene que enterarse de la revocación. Se mira ANTES de [`Self::forget`], que
+    /// borra el programa entero. Devuelve los `resource_id` tal como se guardaron.
+    pub fn decided_resources(&self, binary_path: &str) -> Vec<String> {
+        self.applications
+            .get(binary_path)
+            .map(|app| {
+                app.decisions
+                    .iter()
+                    .filter(|(_, decision)| **decision != Decision::Unknown)
+                    .map(|(resource_id, _)| resource_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Lo que la pantalla muestra.
     ///
     /// Se sacan las decisiones que caen fuera del alcance declarado del
