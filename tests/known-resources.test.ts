@@ -66,6 +66,16 @@ describe('los recursos que el diálogo conoce', () => {
 		}
 	});
 
+	test('incluyen el diagnóstico, con sus textos en los dos idiomas', () => {
+		expect(KNOWN_RESOURCES as readonly string[]).toContain('diagnostics');
+		expect(isKnownResource('diagnostics')).toBe(true);
+		for (const language of LANGUAGES) {
+			const diagnostics = catalog(language).resources.diagnostics;
+			expect(diagnostics?.title, `${language}.yml: diagnostics.title`).toContain('{0}');
+			expect(diagnostics?.explanation, `${language}.yml: diagnostics.explanation`).toBeString();
+		}
+	});
+
 	test('incluyen input (control del puntero del teléfono), distinto de input-capture', () => {
 		expect(KNOWN_RESOURCES as readonly string[]).toContain('input');
 		expect(isKnownResource('input')).toBe(true);

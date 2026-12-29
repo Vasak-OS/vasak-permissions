@@ -1879,10 +1879,13 @@ mod enforcement_tests {
         assert!(alcance.contains(&"diagnostics"));
     }
 
-    /// Sólo Lince puede pedir `diagnostics`: acotarlo impide que otro programa
-    /// acotado muestre el mismo diálogo para leer la salud del sistema.
+    /// Ningún otro binario **acotado** (los de `SCOPED_BINARIES`) puede pedir
+    /// `diagnostics`: acotarlo impide que otra aplicación con alcance muestre el
+    /// mismo diálogo para leer la salud del sistema. No es exclusividad absoluta:
+    /// un binario fuera de la lista no tiene alcance y pasa por el default
+    /// permisivo, igual que `files` y `web`.
     #[test]
-    fn solo_lince_puede_pedir_el_diagnostico() {
+    fn ningun_binario_acotado_salvo_lince_pide_el_diagnostico() {
         let mut otros = 0;
         for (binary, scope) in SCOPED_BINARIES {
             if binary != "/usr/bin/vasak-assistant" {
