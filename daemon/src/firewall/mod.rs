@@ -475,15 +475,21 @@ impl<M: MotorBpf> Enforcer<M> {
         Ok(())
     }
 
-    /// Quita la marca de un pid **que nosotros marcamos** —al salir el proceso o
-    /// al apagar el switch—. No hace nada si no lo teníamos marcado. Usa el uid
-    /// anotado, que es la única forma de reconstruir la clave una vez que el
-    /// proceso ya no está.
+    /// Limpieza de **salida** de un pid **que nosotros marcamos**: al recibir su
+    /// evento `Exit`, o cuando el barrido lo encuentra como sobrante **muerto o
+    /// reciclado** (ver [`Self::reconciliar`]). No hace nada si no lo teníamos
+    /// marcado. Usa el uid anotado, que es la única forma de reconstruir la clave
+    /// una vez que el proceso ya no está.
     ///
     /// Limpia **las dos** capas: el kill-switch de M0 (`BLOCKED`) y, si el pid
     /// estaba enrolado por una regla de dominio, sus IPs cortadas en
     /// `DOMAIN_BLOCKED`. Un pid reciclado heredaría un corte ajeno si no se
     /// limpiaran, así que se quitan las dos al salir.
+    ///
+    /// Para bajar **sólo** el corte total M0 de un pid que sigue **vivo** —cuando
+    /// se le apaga el switch de red pero su regla de dominio sigue vigente— va
+    /// [`Self::desmarcar_kill_switch`]: limpiar las dos capas ahí dejaría al pid
+    /// sin su bloqueo de dominio pese a que la regla no cambió (#150).
     pub fn limpiar(&mut self, pid: u32) -> Result<(), String> {
         if let Some(dom) = self.dominio.remove(&pid) {
             let pid_key = clave(dom.uid, pid);
@@ -507,6 +513,25 @@ impl<M: MotorBpf> Enforcer<M> {
         // quitarlo— hace que un barrido posterior ([`Self::reconciliar`]) lo
         // reintente, en vez de que el corte quede pegado hasta que el proceso
         // salga. Fail-closed: ante la duda, el pid queda cortado y marcado.
+        if let Some(&uid) = self.marcados.get(&pid) {
+            self.firewall.unblock(uid, pid)?;
+            self.marcados.remove(&pid);
+        }
+        Ok(())
+    }
+
+    /// Baja **sólo** el kill-switch de M0 de un pid, sin tocar su enrolado de
+    /// dominio (M2). Es la mitad M0 de [`Self::limpiar`], para el camino del
+    /// barrido cuando un pid **vivo** deja el conjunto de corte total pero su
+    /// regla de dominio sigue vigente (#150): llamar `limpiar` ahí le quitaría
+    /// también el bloqueo de dominio y el forzado del resolvedor, dejándolo sin
+    /// esa capa pese a que la regla no cambió. Su entrada en `self.dominio` queda
+    /// intacta; la maquinaria de dominio (snoop/TTL/exec) la sigue manteniendo.
+    ///
+    /// Conserva el reintento de #146 igual que `limpiar`: si el borrado del mapa
+    /// BPF falla de verdad, el pid queda marcado para que el próximo barrido lo
+    /// reintente (fail-closed), en vez de darlo por descortado.
+    fn desmarcar_kill_switch(&mut self, pid: u32) -> Result<(), String> {
         if let Some(&uid) = self.marcados.get(&pid) {
             self.firewall.unblock(uid, pid)?;
             self.marcados.remove(&pid);
@@ -726,9 +751,19 @@ impl<M: MotorBpf> Enforcer<M> {
     /// barrido inicial de `/proc` al arrancar (nada marcado aún → marca todos) y
     /// la resincronización cuando el usuario cambia el switch de una app.
     ///
+    /// `vivos` (`pid → (uid, exe)`, de la misma foto de `/proc`) dice qué pids
+    /// siguen vivos y con qué identidad. Sirve para tratar a un sobrante que sigue
+    /// vivo y con la misma identidad —sólo perdió el corte total— distinto de uno
+    /// muerto o reciclado: al primero se le conserva el bloqueo de dominio, al
+    /// segundo se lo limpia entero (#150). Ver el loop de sobrantes.
+    ///
     /// Devuelve los errores que hubo, sin cortar: un pid que no se pudo marcar no
     /// debe impedir marcar los demás. El llamador los registra ruidoso.
-    pub fn reconciliar(&mut self, deseados: &HashMap<u32, u32>) -> Vec<String> {
+    pub fn reconciliar(
+        &mut self,
+        deseados: &HashMap<u32, u32>,
+        vivos: &HashMap<u32, (u32, String)>,
+    ) -> Vec<String> {
         let mut errores = Vec::new();
         for (&pid, &uid) in deseados {
             // Re-bloqueamos si el pid no está marcado, o si lo está pero con OTRO
@@ -753,7 +788,27 @@ impl<M: MotorBpf> Enforcer<M> {
             .filter(|pid| !deseados.contains_key(pid))
             .collect();
         for pid in sobrantes {
-            if let Err(e) = self.limpiar(pid) {
+            // Un sobrante con enrolado de dominio que sigue VIVO y con la MISMA
+            // identidad (uid y ejecutable) sólo perdió el corte total M0: su regla
+            // de dominio sigue vigente, así que se le baja únicamente el
+            // kill-switch y se le conserva el bloqueo M2 (#150). Si salió, o si el
+            // pid fue reciclado por otra identidad, se limpia entero —las dos
+            // capas—, como en la salida del proceso: un reciclado heredaría si no
+            // un corte de dominio ajeno. Un sobrante sin enrolado de dominio no
+            // tiene M2 que conservar, así que `limpiar` y `desmarcar_kill_switch`
+            // hacen lo mismo y se usa `limpiar`.
+            let conservar_m2 = match (self.dominio.get(&pid), vivos.get(&pid)) {
+                (Some(dom), Some((uid_vivo, exe_vivo))) => {
+                    dom.uid == *uid_vivo && dom.binary == *exe_vivo
+                }
+                _ => false,
+            };
+            let resultado = if conservar_m2 {
+                self.desmarcar_kill_switch(pid)
+            } else {
+                self.limpiar(pid)
+            };
+            if let Err(e) = resultado {
                 errores.push(e);
             }
         }
@@ -1436,14 +1491,14 @@ mod tests {
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 1000u32);
         deseados.insert(43u32, 1000u32);
-        assert!(e.reconciliar(&deseados).is_empty());
+        assert!(e.reconciliar(&deseados, &HashMap::new()).is_empty());
         assert_eq!(e.marcados(), 2);
 
         // Ahora se quita el switch de uno y aparece otro: 42 se limpia, 44 entra.
         let mut deseados2 = HashMap::new();
         deseados2.insert(43u32, 1000u32);
         deseados2.insert(44u32, 1001u32);
-        assert!(e.reconciliar(&deseados2).is_empty());
+        assert!(e.reconciliar(&deseados2, &HashMap::new()).is_empty());
         assert_eq!(e.marcados(), 2);
         assert_eq!(
             e.firewall.motor.quitados,
@@ -1464,7 +1519,7 @@ mod tests {
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 1000u32);
         deseados.insert(43u32, 1000u32);
-        let errores = e.reconciliar(&deseados);
+        let errores = e.reconciliar(&deseados, &HashMap::new());
         // El primer insert falla (MotorFalso falla una vez), el segundo entra.
         assert_eq!(errores.len(), 1);
         assert_eq!(e.marcados(), 1);
@@ -1513,16 +1568,16 @@ mod tests {
         let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 1000u32);
-        assert!(e.reconciliar(&deseados).is_empty());
+        assert!(e.reconciliar(&deseados, &HashMap::new()).is_empty());
         assert_eq!(e.marcados(), 1);
 
         // El pid deja de ser deseado: es un sobrante y hay que limpiarlo.
         let ninguno = HashMap::new();
-        let errores = e.reconciliar(&ninguno);
+        let errores = e.reconciliar(&ninguno, &HashMap::new());
         assert!(!errores.is_empty(), "la primera limpieza falla de verdad");
         assert_eq!(e.marcados(), 1, "queda marcado para el próximo barrido");
 
-        let errores = e.reconciliar(&ninguno);
+        let errores = e.reconciliar(&ninguno, &HashMap::new());
         assert!(errores.is_empty(), "el reintento tiene éxito: {errores:?}");
         assert_eq!(e.marcados(), 0);
         assert_eq!(e.firewall.motor.quitados, vec![clave(1000, 42)]);
@@ -1542,14 +1597,14 @@ mod tests {
         let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
         e.bloquear(1000, 42).expect("marcar con el uid viejo");
         // El pid sobra y su limpieza falla de verdad: queda marcado con el uid viejo.
-        let errores = e.reconciliar(&HashMap::new());
+        let errores = e.reconciliar(&HashMap::new(), &HashMap::new());
         assert!(!errores.is_empty());
         assert_eq!(e.marcados(), 1);
 
         // El pid vuelve reciclado bajo otro uid y se pide cortarlo.
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 2000u32);
-        let errores = e.reconciliar(&deseados);
+        let errores = e.reconciliar(&deseados, &HashMap::new());
         assert!(errores.is_empty(), "{errores:?}");
         assert!(
             e.firewall
@@ -1780,6 +1835,125 @@ mod tests {
             vec![(clave(1000, 42), a)],
             "dominio limpio"
         );
+    }
+
+    /// Arma un enforcer con el pid 42 (uid 1000, `/app`) cortado por M0 **y**
+    /// enrolado por dominio con una IP. Devuelve la IP.
+    fn enforcer_con_m0_y_dominio() -> (Enforcer<MotorFalso>, [u8; 16]) {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        e.bloquear(1000, 42).expect("M0");
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+        assert_eq!((e.marcados(), e.dominio_marcados()), (1, 1));
+        (e, a)
+    }
+
+    fn vivos_de(pid: u32, uid: u32, exe: &str) -> HashMap<u32, (u32, String)> {
+        HashMap::from([(pid, (uid, exe.to_string()))])
+    }
+
+    /// #150: un pid VIVO con la misma identidad que pierde el corte total (el
+    /// usuario apaga el switch de red) baja M0 pero conserva su bloqueo de dominio:
+    /// su regla de dominio no cambió.
+    #[test]
+    fn reconciliar_conserva_el_dominio_de_un_sobrante_vivo_de_la_misma_identidad() {
+        let (mut e, a) = enforcer_con_m0_y_dominio();
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/app"));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0, "el corte total tiene que bajar");
+        assert_eq!(e.motor().quitados, vec![clave(1000, 42)], "M0 desmarcado");
+        assert_eq!(e.dominio_marcados(), 1, "el pid sigue enrolado por dominio");
+        assert_eq!(e.ips_dominio(42), Some(vec![a]));
+        assert!(
+            e.motor().quitados_ip.is_empty(),
+            "no se le quita ninguna IP de dominio: {:?}",
+            e.motor().quitados_ip
+        );
+    }
+
+    /// No-regresión: un sobrante MUERTO (ya no figura entre los vivos) se limpia
+    /// entero, las dos capas.
+    #[test]
+    fn reconciliar_limpia_las_dos_capas_de_un_sobrante_muerto() {
+        let (mut e, a) = enforcer_con_m0_y_dominio();
+
+        let errores = e.reconciliar(&HashMap::new(), &HashMap::new());
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.dominio_marcados(), 0, "el muerto no deja dominio");
+        assert_eq!(e.motor().quitados, vec![clave(1000, 42)]);
+        assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
+    }
+
+    /// Un pid reciclado por OTRO uid no hereda el corte de dominio del anterior:
+    /// se limpian las dos capas.
+    #[test]
+    fn reconciliar_limpia_las_dos_capas_si_el_pid_fue_reciclado_por_otro_uid() {
+        let (mut e, a) = enforcer_con_m0_y_dominio();
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 2000, "/app"));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.dominio_marcados(), 0, "el reciclado no hereda el dominio");
+        assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
+    }
+
+    /// Ídem si el pid fue reciclado por OTRO ejecutable del mismo uid.
+    #[test]
+    fn reconciliar_limpia_las_dos_capas_si_el_pid_fue_reciclado_por_otro_ejecutable() {
+        let (mut e, a) = enforcer_con_m0_y_dominio();
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/otro"));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.dominio_marcados(), 0, "el reciclado no hereda el dominio");
+        assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
+    }
+
+    /// Un sobrante vivo SIN enrolado de dominio sólo tiene M0: se baja igual, sin
+    /// tocar el mapa de dominio.
+    #[test]
+    fn reconciliar_un_sobrante_vivo_sin_dominio_solo_baja_el_corte_total() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.bloquear(1000, 42).expect("M0");
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/app"));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.motor().quitados, vec![clave(1000, 42)]);
+        assert_eq!(e.dominio_marcados(), 0);
+        assert!(e.motor().quitados_ip.is_empty());
+    }
+
+    /// Fail-closed (#146) también en la rama que conserva el dominio: si el
+    /// borrado de M0 falla de verdad, el pid sigue marcado y se reintenta.
+    #[test]
+    fn reconciliar_conservando_dominio_reintenta_si_el_unblock_falla() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        e.bloquear(1000, 42).expect("M0");
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+        let vivos = vivos_de(42, 1000, "/app");
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos);
+        assert!(!errores.is_empty(), "el fallo real tiene que subir");
+        assert_eq!(e.marcados(), 1, "queda marcado para reintentar");
+        assert_eq!(e.dominio_marcados(), 1);
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.dominio_marcados(), 1, "y el dominio se conserva");
     }
 
     /// Granularidad por binario: la clave lleva el pid, así que lo cortado para un

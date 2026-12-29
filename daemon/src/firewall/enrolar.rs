@@ -208,14 +208,20 @@ pub fn atender_evento<M: MotorBpf>(ctx: &Contexto<M>, evento: Evento, pid: u32) 
     super::dominio::reconciliar_pid(ctx, uid, pid, &exe, super::dominio::ahora_epoch());
 }
 
-/// Barre `/proc` y devuelve `pid → uid` de los procesos vivos cuyo ejecutable
-/// está cortado para su uid. Es el **estado deseado** para
-/// [`super::Enforcer::reconciliar`]: el barrido inicial al arrancar y la
+/// Barre `/proc` y devuelve dos fotos para [`super::Enforcer::reconciliar`]: el
+/// **estado deseado** (`pid → uid` de los procesos vivos cuyo ejecutable está
+/// cortado para su uid) y el conjunto de **pids vivos** con su identidad
+/// (`pid → (uid, exe)`). La segunda la usa `reconciliar` para distinguir, entre
+/// sus sobrantes, un pid vivo que sólo perdió el corte total —al que hay que
+/// conservarle el bloqueo de dominio— de uno muerto o reciclado —al que hay que
+/// limpiar entero— (#150). Se arma de la misma pasada: `identidad_de` ya se
+/// calcula para cada entrada. La usan el barrido inicial al arrancar y la
 /// resincronización cuando el usuario cambia el switch.
-pub fn barrer_proc(red: &RedCortada) -> HashMap<u32, u32> {
+pub fn barrer_proc(red: &RedCortada) -> (HashMap<u32, u32>, HashMap<u32, (u32, String)>) {
     let mut deseados = HashMap::new();
+    let mut vivos = HashMap::new();
     let Ok(entradas) = std::fs::read_dir("/proc") else {
-        return deseados;
+        return (deseados, vivos);
     };
     for entrada in entradas.flatten() {
         let Ok(nombre) = entrada.file_name().into_string() else {
@@ -228,9 +234,10 @@ pub fn barrer_proc(red: &RedCortada) -> HashMap<u32, u32> {
             if esta_cortado(red, uid, &exe) {
                 deseados.insert(pid, uid);
             }
+            vivos.insert(pid, (uid, exe));
         }
     }
-    deseados
+    (deseados, vivos)
 }
 
 /// Barre `/proc` y reconcilia el enforcer contra lo que la política dice ahora.
@@ -259,19 +266,19 @@ pub fn resincronizar<M: MotorBpf>(ctx: &Contexto<M>) {
 fn resincronizar_con<M, F>(ctx: &Contexto<M>, foto: F)
 where
     M: MotorBpf,
-    F: FnOnce(&RedCortada) -> HashMap<u32, u32>,
+    F: FnOnce(&RedCortada) -> (HashMap<u32, u32>, HashMap<u32, (u32, String)>),
 {
     let Ok(_barrido) = ctx.barrido.lock() else {
         return;
     };
-    let deseados = foto(&ctx.red);
+    let (deseados, vivos) = foto(&ctx.red);
     let Ok(mut guard) = ctx.enforcer.lock() else {
         return;
     };
     let Some(enf) = guard.as_mut() else {
         return;
     };
-    for e in enf.reconciliar(&deseados) {
+    for e in enf.reconciliar(&deseados, &vivos) {
         tracing::error!("Cortafuegos (resincronización): {e}");
     }
 }
@@ -355,18 +362,38 @@ mod tests {
     fn barrer_proc_encuentra_el_proceso_propio_cortado() {
         let red = red_vacia();
         fijar(&red, mi_uid(), &mi_exe(), true);
-        let deseados = barrer_proc(&red);
+        let (deseados, vivos) = barrer_proc(&red);
         assert_eq!(
             deseados.get(&std::process::id()),
             Some(&mi_uid()),
             "el proceso de la prueba tenía que aparecer como cortado"
+        );
+        assert_eq!(
+            vivos.get(&std::process::id()),
+            Some(&(mi_uid(), mi_exe())),
+            "y figurar entre los vivos con su identidad (uid, ejecutable)"
+        );
+    }
+
+    /// #150: `vivos` trae a todo pid vivo, esté cortado o no: es lo que permite a
+    /// `reconciliar` distinguir un sobrante vivo de uno muerto.
+    #[test]
+    fn barrer_proc_lista_como_vivo_al_proceso_no_cortado() {
+        let (deseados, vivos) = barrer_proc(&red_vacia());
+        assert!(!deseados.contains_key(&std::process::id()));
+        assert_eq!(
+            vivos.get(&std::process::id()),
+            Some(&(mi_uid(), mi_exe())),
+            "un proceso vivo no cortado igual tiene que figurar en la foto de vivos"
         );
     }
 
     /// Y con el conjunto vacío, nadie aparece —ni el proceso propio—.
     #[test]
     fn barrer_proc_no_incluye_lo_no_cortado() {
-        assert!(!barrer_proc(&red_vacia()).contains_key(&std::process::id()));
+        assert!(!barrer_proc(&red_vacia())
+            .0
+            .contains_key(&std::process::id()));
     }
 
     /// Un `exec` cortado marca el pid en el cortafuegos; el `exit` lo limpia. Es
@@ -420,6 +447,57 @@ mod tests {
         assert!(
             !enf.motor().insertados.is_empty(),
             "y de verdad escribió el mapa del cortafuegos"
+        );
+    }
+
+    /// #150: al apagar el switch de red de una app con regla de dominio, el barrido
+    /// baja el corte total (M0) pero conserva el bloqueo de dominio (M2) del pid
+    /// vivo: su regla de dominio no cambió. Contra el `/proc` real del proceso de
+    /// la prueba (vivo, misma identidad).
+    #[test]
+    fn resincronizar_conserva_el_bloqueo_de_dominio_del_pid_vivo_al_apagar_el_switch() {
+        let red = red_vacia();
+        fijar(&red, mi_uid(), &mi_exe(), true);
+        let ctx = ctx_con_falso(red.clone());
+        let pid = std::process::id();
+        let ip = [192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        resincronizar(&ctx);
+        {
+            let mut guard = ctx.enforcer.lock().unwrap();
+            let enf = guard.as_mut().unwrap();
+            assert!(enf
+                .reconciliar_dominio_pid(
+                    mi_uid(),
+                    pid,
+                    &mi_exe(),
+                    std::collections::HashSet::from([ip]),
+                    true
+                )
+                .is_empty());
+            assert_eq!(enf.dominio_marcados(), 1);
+        }
+
+        // El usuario apaga el switch de red: M0 baja, la regla de dominio sigue.
+        fijar(&red, mi_uid(), &mi_exe(), false);
+        resincronizar(&ctx);
+
+        let guard = ctx.enforcer.lock().unwrap();
+        let enf = guard.as_ref().unwrap();
+        let k = (u64::from(mi_uid()) << 32) | u64::from(pid);
+        assert_eq!(enf.marcados(), 0, "el corte total tiene que haber bajado");
+        assert!(
+            enf.motor().quitados.contains(&k),
+            "M0 desmarcado en el mapa"
+        );
+        assert_eq!(
+            enf.ips_dominio(pid),
+            Some(vec![ip]),
+            "el bloqueo de dominio del pid vivo tiene que seguir enrolado"
+        );
+        assert!(
+            enf.motor().quitados_ip.is_empty(),
+            "no se le quitó ninguna IP de dominio: {:?}",
+            enf.motor().quitados_ip
         );
     }
 
@@ -499,7 +577,7 @@ mod tests {
             0,
             "el corte de otro uid no puede alcanzar a este proceso"
         );
-        assert!(!barrer_proc(&ctx.red).contains_key(&std::process::id()));
+        assert!(!barrer_proc(&ctx.red).0.contains_key(&std::process::id()));
 
         fijar(&ctx.red, mi_uid(), &mi_exe(), true);
         atender_evento(&ctx, Evento::Exec, std::process::id());
@@ -577,7 +655,7 @@ mod tests {
                 // Retenida hasta que la prueba la libere.
                 liberar_rx.recv().unwrap();
                 orden1.lock().unwrap().push("foto1_fin");
-                HashMap::new()
+                (HashMap::new(), HashMap::new())
             });
         });
 
@@ -595,7 +673,7 @@ mod tests {
         let hilo2 = std::thread::spawn(move || {
             resincronizar_con(&ctx2, |_| {
                 orden2.lock().unwrap().push("foto2");
-                HashMap::new()
+                (HashMap::new(), HashMap::new())
             });
         });
 
