@@ -208,29 +208,76 @@ pub fn atender_evento<M: MotorBpf>(ctx: &Contexto<M>, evento: Evento, pid: u32) 
     super::dominio::reconciliar_pid(ctx, uid, pid, &exe, super::dominio::ahora_epoch());
 }
 
-/// Barre `/proc` y devuelve `pid → uid` de los procesos vivos cuyo ejecutable
-/// está cortado para su uid. Es el **estado deseado** para
-/// [`super::Enforcer::reconciliar`]: el barrido inicial al arrancar y la
-/// resincronización cuando el usuario cambia el switch.
-pub fn barrer_proc(red: &RedCortada) -> HashMap<u32, u32> {
+/// Las dos fotos de `/proc` que [`barrer_proc`] arma para
+/// [`super::Enforcer::reconciliar`]: el **estado deseado** (`pid → uid` de los
+/// cortados) y el conjunto de **pids vivos** (los que tienen entrada `/proc/PID`).
+type FotoProc = (HashMap<u32, u32>, HashSet<u32>);
+
+/// Barre `/proc` y devuelve dos fotos para [`super::Enforcer::reconciliar`]: el
+/// **estado deseado** (`pid → uid` de los procesos vivos cuyo ejecutable está
+/// cortado para su uid) y el conjunto de **pids vivos** (todo pid con entrada
+/// `/proc/PID`). El segundo lo usa `reconciliar` para distinguir, entre sus
+/// sobrantes, un pid que sigue vivo —al que hay que conservarle el bloqueo de
+/// dominio (#150)— de uno muerto —al que hay que limpiar entero—. La liveness es
+/// la **existencia del directorio `/proc/PID`**, no la del ejecutable: un líder
+/// multihilo cuyo hilo principal ya salió deja `/proc/PID` (entrada zombie) pero
+/// `/proc/PID/exe` da `ENOENT`, y ese proceso sigue vivo; mirar el ejecutable lo
+/// tomaría por muerto y le bajaría el dominio estando vivo. La usan el barrido
+/// inicial al arrancar y la resincronización cuando el usuario cambia el switch.
+///
+/// Devuelve `None` si no se pudo **enumerar** `/proc` (el `read_dir` falló): una
+/// foto vacía no se distingue de «no hay ningún proceso vivo», y
+/// [`super::Enforcer::reconciliar`] la leería como que todo lo marcado sobra y le
+/// bajaría el corte —fail-open: la red de los cortados se reabriría sólo porque
+/// `/proc` no se pudo leer—. Mejor no entregar foto; el llamador saltea el
+/// reconcile esa vuelta. Lo mismo si el iterador de `ReadDir` devuelve un error a
+/// mitad del escaneo (un `getdents` fallido tras abrir el directorio): la foto
+/// quedaría **parcial** —faltarían los procesos no escaneados— y una foto parcial
+/// es tan inservible como una vacía, así que también se devuelve `None`. Una
+/// entrada suelta ilegible (un pid que salió entre el `read_dir` y el
+/// `identidad_de`) sí se saltea con `continue`: es un proceso que ya no está, no
+/// una foto inservible.
+pub fn barrer_proc(red: &RedCortada) -> Option<FotoProc> {
+    barrer_proc_con(red, identidad_de)
+}
+
+/// El cuerpo de [`barrer_proc`] con la lectura de identidad inyectable, para que
+/// las pruebas puedan forzar que `identidad` falle sobre un pid **vivo** —el caso
+/// del líder multihilo zombie, imposible de montar sobre el `/proc` real— y
+/// comprobar que ese pid igual queda en `vivos`. En producción recibe
+/// [`identidad_de`].
+fn barrer_proc_con<F>(red: &RedCortada, identidad: F) -> Option<FotoProc>
+where
+    F: Fn(u32) -> Option<(u32, String)>,
+{
     let mut deseados = HashMap::new();
-    let Ok(entradas) = std::fs::read_dir("/proc") else {
-        return deseados;
-    };
-    for entrada in entradas.flatten() {
+    let mut vivos = HashSet::new();
+    let entradas = std::fs::read_dir("/proc").ok()?;
+    for entrada in entradas {
+        // Un error del iterador es una enumeración incompleta de `/proc`, no una
+        // entrada que se pueda saltear: se descarta la foto entera (parcial =
+        // inservible) para no tratar como sobrantes a los procesos que faltaron.
+        let Ok(entrada) = entrada else {
+            return None;
+        };
         let Ok(nombre) = entrada.file_name().into_string() else {
             continue;
         };
         let Ok(pid) = nombre.parse::<u32>() else {
             continue; // no es un pid: `/proc/self`, `/proc/stat`, …
         };
-        if let Some((uid, exe)) = identidad_de(pid) {
+        // El directorio `/proc/PID` existe ⇒ el pid está vivo. Se anota ANTES de
+        // `identidad`, que puede fallar para un proceso vivo (líder multihilo
+        // zombie: `/proc/PID/exe` da `ENOENT`): la liveness no depende de poder
+        // leer el ejecutable.
+        vivos.insert(pid);
+        if let Some((uid, exe)) = identidad(pid) {
             if esta_cortado(red, uid, &exe) {
                 deseados.insert(pid, uid);
             }
         }
     }
-    deseados
+    Some((deseados, vivos))
 }
 
 /// Barre `/proc` y reconcilia el enforcer contra lo que la política dice ahora.
@@ -259,19 +306,29 @@ pub fn resincronizar<M: MotorBpf>(ctx: &Contexto<M>) {
 fn resincronizar_con<M, F>(ctx: &Contexto<M>, foto: F)
 where
     M: MotorBpf,
-    F: FnOnce(&RedCortada) -> HashMap<u32, u32>,
+    F: FnOnce(&RedCortada) -> Option<FotoProc>,
 {
     let Ok(_barrido) = ctx.barrido.lock() else {
         return;
     };
-    let deseados = foto(&ctx.red);
+    let Some((deseados, vivos)) = foto(&ctx.red) else {
+        // La foto de `/proc` no se pudo tomar (ver [`barrer_proc`]): se saltea el
+        // reconcile esta vuelta en vez de aplicar una foto vacía que trataría cada
+        // pid marcado como sobrante y le bajaría el corte (fail-open). El próximo
+        // barrido —al reabrir la app de Configuración o al re-cambiar el switch—
+        // reintenta.
+        tracing::warn!(
+            "Cortafuegos: no se pudo enumerar /proc; se saltea la resincronización esta vuelta"
+        );
+        return;
+    };
     let Ok(mut guard) = ctx.enforcer.lock() else {
         return;
     };
     let Some(enf) = guard.as_mut() else {
         return;
     };
-    for e in enf.reconciliar(&deseados) {
+    for e in enf.reconciliar(&deseados, &vivos) {
         tracing::error!("Cortafuegos (resincronización): {e}");
     }
 }
@@ -355,18 +412,53 @@ mod tests {
     fn barrer_proc_encuentra_el_proceso_propio_cortado() {
         let red = red_vacia();
         fijar(&red, mi_uid(), &mi_exe(), true);
-        let deseados = barrer_proc(&red);
+        let (deseados, vivos) = barrer_proc(&red).expect("/proc se tenía que poder leer");
         assert_eq!(
             deseados.get(&std::process::id()),
             Some(&mi_uid()),
             "el proceso de la prueba tenía que aparecer como cortado"
         );
+        assert!(
+            vivos.contains(&std::process::id()),
+            "y figurar entre los vivos"
+        );
+    }
+
+    /// #150: `vivos` trae a todo pid vivo, esté cortado o no: es lo que permite a
+    /// `reconciliar` distinguir un sobrante vivo de uno muerto.
+    #[test]
+    fn barrer_proc_lista_como_vivo_al_proceso_no_cortado() {
+        let (deseados, vivos) = barrer_proc(&red_vacia()).expect("/proc se tenía que poder leer");
+        assert!(!deseados.contains_key(&std::process::id()));
+        assert!(
+            vivos.contains(&std::process::id()),
+            "un proceso vivo no cortado igual tiene que figurar en la foto de vivos"
+        );
+    }
+
+    /// Líder multihilo zombie: `/proc/PID` existe pero su ejecutable es ilegible
+    /// (la identidad falla). La liveness viene de la entrada `/proc/PID`, no de
+    /// poder leer el ejecutable: el pid igual queda en `vivos`, aunque no en `deseados`.
+    #[test]
+    fn barrer_proc_cuenta_como_vivo_al_pid_cuyo_ejecutable_es_ilegible() {
+        let red = red_vacia();
+        fijar(&red, mi_uid(), &mi_exe(), true);
+        let (deseados, vivos) =
+            barrer_proc_con(&red, |_| None).expect("/proc se tenía que poder leer");
+        assert!(
+            vivos.contains(&std::process::id()),
+            "el pid con exe ilegible sigue vivo: existe /proc/PID"
+        );
+        assert!(deseados.is_empty(), "sin identidad no hay nada que cortar");
     }
 
     /// Y con el conjunto vacío, nadie aparece —ni el proceso propio—.
     #[test]
     fn barrer_proc_no_incluye_lo_no_cortado() {
-        assert!(!barrer_proc(&red_vacia()).contains_key(&std::process::id()));
+        assert!(!barrer_proc(&red_vacia())
+            .expect("/proc se tenía que poder leer")
+            .0
+            .contains_key(&std::process::id()));
     }
 
     /// Un `exec` cortado marca el pid en el cortafuegos; el `exit` lo limpia. Es
@@ -420,6 +512,57 @@ mod tests {
         assert!(
             !enf.motor().insertados.is_empty(),
             "y de verdad escribió el mapa del cortafuegos"
+        );
+    }
+
+    /// #150: al apagar el switch de red de una app con regla de dominio, el barrido
+    /// baja el corte total (M0) pero conserva el bloqueo de dominio (M2) del pid
+    /// vivo: su regla de dominio no cambió. Contra el `/proc` real del proceso de
+    /// la prueba (vivo, misma identidad).
+    #[test]
+    fn resincronizar_conserva_el_bloqueo_de_dominio_del_pid_vivo_al_apagar_el_switch() {
+        let red = red_vacia();
+        fijar(&red, mi_uid(), &mi_exe(), true);
+        let ctx = ctx_con_falso(red.clone());
+        let pid = std::process::id();
+        let ip = [192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        resincronizar(&ctx);
+        {
+            let mut guard = ctx.enforcer.lock().unwrap();
+            let enf = guard.as_mut().unwrap();
+            assert!(enf
+                .reconciliar_dominio_pid(
+                    mi_uid(),
+                    pid,
+                    &mi_exe(),
+                    std::collections::HashSet::from([ip]),
+                    true
+                )
+                .is_empty());
+            assert_eq!(enf.dominio_marcados(), 1);
+        }
+
+        // El usuario apaga el switch de red: M0 baja, la regla de dominio sigue.
+        fijar(&red, mi_uid(), &mi_exe(), false);
+        resincronizar(&ctx);
+
+        let guard = ctx.enforcer.lock().unwrap();
+        let enf = guard.as_ref().unwrap();
+        let k = (u64::from(mi_uid()) << 32) | u64::from(pid);
+        assert_eq!(enf.marcados(), 0, "el corte total tiene que haber bajado");
+        assert!(
+            enf.motor().quitados.contains(&k),
+            "M0 desmarcado en el mapa"
+        );
+        assert_eq!(
+            enf.ips_dominio(pid),
+            Some(vec![ip]),
+            "el bloqueo de dominio del pid vivo tiene que seguir enrolado"
+        );
+        assert!(
+            enf.motor().quitados_ip.is_empty(),
+            "no se le quitó ninguna IP de dominio: {:?}",
+            enf.motor().quitados_ip
         );
     }
 
@@ -499,7 +642,10 @@ mod tests {
             0,
             "el corte de otro uid no puede alcanzar a este proceso"
         );
-        assert!(!barrer_proc(&ctx.red).contains_key(&std::process::id()));
+        assert!(!barrer_proc(&ctx.red)
+            .expect("/proc se tenía que poder leer")
+            .0
+            .contains_key(&std::process::id()));
 
         fijar(&ctx.red, mi_uid(), &mi_exe(), true);
         atender_evento(&ctx, Evento::Exec, std::process::id());
@@ -554,6 +700,63 @@ mod tests {
         assert!(enf.motor().quitados.contains(&clave));
     }
 
+    /// `barrer_proc` con un `/proc` legible entrega foto (`Some`). El camino `None`
+    /// (el `read_dir` falla) no se puede forzar sobre el `/proc` real; lo cubre la
+    /// prueba de `resincronizar_con` con una foto que devuelve `None`.
+    #[test]
+    fn barrer_proc_entrega_foto_cuando_proc_se_puede_leer() {
+        let foto = barrer_proc(&red_vacia());
+        assert!(foto.is_some(), "con /proc legible tiene que haber foto");
+        assert!(!foto.unwrap().1.is_empty(), "y traer al menos algún vivo");
+    }
+
+    /// Fail-closed: si no se pudo tomar la foto de `/proc` (`None`), la
+    /// resincronización NO reconcilia: un pid cortado (M0) y enrolado por dominio
+    /// (M2) conserva su marca, su corte y su bloqueo. Con una foto vacía aplicada
+    /// se lo trataría como sobrante y se le reabriría la red.
+    #[test]
+    fn resincronizar_sin_foto_de_proc_no_baja_ni_el_corte_ni_el_dominio() {
+        let ctx = ctx_con_falso(red_vacia());
+        let pid_cortado = 4_000_001;
+        let pid_dominio = 4_000_002;
+        let ip = [7u8; 16];
+        {
+            let mut guard = ctx.enforcer.lock().unwrap();
+            let enf = guard.as_mut().unwrap();
+            enf.bloquear(1000, pid_cortado).expect("M0");
+            enf.reconciliar_dominio_pid(
+                1000,
+                pid_dominio,
+                "/app",
+                std::iter::once(ip).collect(),
+                true,
+            );
+            enf.bloquear(1000, pid_dominio).expect("M0 + M2");
+        }
+
+        resincronizar_con(&ctx, |_| None);
+
+        let guard = ctx.enforcer.lock().unwrap();
+        let enf = guard.as_ref().unwrap();
+        assert_eq!(enf.marcados(), 2, "los dos pids siguen cortados");
+        assert_eq!(enf.dominio_marcados(), 1, "y el de dominio sigue enrolado");
+        assert!(
+            enf.motor().quitados.is_empty(),
+            "no se bajó ningún corte: {:?}",
+            enf.motor().quitados
+        );
+        assert!(
+            enf.motor().quitados_ip.is_empty(),
+            "no se quitó ninguna IP de dominio: {:?}",
+            enf.motor().quitados_ip
+        );
+        assert!(
+            enf.motor().desforzados.is_empty(),
+            "no se desforzó a nadie: {:?}",
+            enf.motor().desforzados
+        );
+    }
+
     /// #142: dos barridos sobre el mismo contexto no se pisan: mientras uno tiene
     /// tomada la foto, el otro no puede ni empezar la suya, porque el candado de
     /// barrido envuelve foto y aplicación. Determinista: la foto del primer
@@ -577,7 +780,7 @@ mod tests {
                 // Retenida hasta que la prueba la libere.
                 liberar_rx.recv().unwrap();
                 orden1.lock().unwrap().push("foto1_fin");
-                HashMap::new()
+                Some((HashMap::new(), HashSet::new()))
             });
         });
 
@@ -595,7 +798,7 @@ mod tests {
         let hilo2 = std::thread::spawn(move || {
             resincronizar_con(&ctx2, |_| {
                 orden2.lock().unwrap().push("foto2");
-                HashMap::new()
+                Some((HashMap::new(), HashSet::new()))
             });
         });
 
