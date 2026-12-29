@@ -92,6 +92,12 @@ resources:
     explanation: >-
       Va a poder buscar en la web y leer páginas por vos, para responderte. No
       inicia sesión en tus cuentas ni envía nada en tu nombre.
+  diagnostics:
+    title: ¿Querés que {0} revise la salud del sistema?
+    explanation: >-
+      Va a poder leer la salud de tu sistema —unidades que fallaron y crashes
+      recientes— para ayudar a diagnosticar problemas. Sólo lee esa información;
+      no modifica nada.
 
 blocked:
   camera: "{0} quiso usar la cámara"

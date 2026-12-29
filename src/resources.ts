@@ -46,6 +46,10 @@ export const KNOWN_RESOURCES = [
 	// Buscar en la web y leer páginas por cuenta del usuario (la habilidad web de
 	// Lince). Como `files`: consentimiento y visibilidad, no una frontera.
 	'web',
+	// Leer la salud del sistema —unidades que fallaron, crashes recientes, rutas
+	// de ejecutables— para diagnosticar problemas (la habilidad de diagnóstico de
+	// Lince). Como `files` y `web`: consentimiento y visibilidad, no una frontera.
+	'diagnostics',
 ] as const;
 
 export type KnownResource = (typeof KNOWN_RESOURCES)[number];
