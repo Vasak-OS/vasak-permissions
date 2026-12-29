@@ -240,6 +240,7 @@ mod tests {
         Contexto {
             enforcer: Arc::new(Mutex::new(Some(enforcer_falso()))),
             red: RedCortada::new(Mutex::new(HashMap::new())),
+            barrido: Arc::new(Mutex::new(())),
             dominios: crate::firewall::dominio::dominios_bloqueados_nuevo(HashMap::new()),
             dns: crate::firewall::dns::modelo_dns_nuevo(),
         }
@@ -434,6 +435,7 @@ nameserver no-es-ip
         let ctx: Contexto<MotorFalso> = Contexto {
             enforcer: Arc::new(Mutex::new(None)),
             red: RedCortada::new(Mutex::new(HashMap::new())),
+            barrido: Arc::new(Mutex::new(())),
             dominios: crate::firewall::dominio::dominios_bloqueados_nuevo(HashMap::new()),
             dns: crate::firewall::dns::modelo_dns_nuevo(),
         };
