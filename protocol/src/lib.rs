@@ -1398,6 +1398,7 @@ mod tests {
             Resource::Network,
             Resource::Files,
             Resource::Web,
+            Resource::Diagnostics,
             Resource::Account(AccountResource::Email),
             Resource::Account(AccountResource::Calendar),
             Resource::Account(AccountResource::Contacts),
@@ -1840,6 +1841,64 @@ mod enforcement_tests {
         // Un binario fuera de la lista no está acotado: puede pedir cualquier id.
         assert!(may_request("/usr/bin/cualquier-otro", "web"));
     }
+
+    /// `diagnostics` se escribe así en disco: si el texto cambia, la decisión
+    /// guardada deja de coincidir y se vuelve a preguntar.
+    #[test]
+    fn el_recurso_diagnostics_se_escribe_diagnostics() {
+        assert_eq!(Resource::Diagnostics.as_id(), "diagnostics");
+        assert_eq!(
+            Resource::from_id("diagnostics"),
+            Some(Resource::Diagnostics)
+        );
+    }
+
+    /// Como `files` y `web`, el diagnóstico es consentimiento y visibilidad, no
+    /// una frontera: se puede decidir (corta el camino de la habilidad) pero
+    /// ningún perfil lo niega, así que no se promete como `is_enforceable`.
+    #[test]
+    fn el_diagnostico_se_decide_pero_no_es_una_frontera() {
+        assert!(Resource::Diagnostics.decision_has_effect());
+        assert!(Resource::Diagnostics.decision_has_effect_for("/usr/bin/vasak-assistant"));
+        assert!(!Resource::Diagnostics.is_enforceable());
+    }
+
+    /// Por el portal no llega el diagnóstico: guardar una decisión contra una
+    /// identidad del portal dejaría un interruptor que no mueve nada.
+    #[test]
+    fn el_diagnostico_no_tiene_efecto_para_una_identidad_del_portal() {
+        assert!(!Resource::Diagnostics.decision_has_effect_for("portal:org.ejemplo.App"));
+    }
+
+    /// Lince puede pedir `diagnostics`, y su alcance lo declara: sin esa entrada
+    /// el demonio lo negaría «sin preguntar» por fuera de alcance.
+    #[test]
+    fn lince_puede_pedir_el_diagnostico() {
+        assert!(may_request("/usr/bin/vasak-assistant", "diagnostics"));
+        let alcance = scope_of("/usr/bin/vasak-assistant").expect("Lince tiene alcance");
+        assert!(alcance.contains(&"diagnostics"));
+    }
+
+    /// Sólo Lince puede pedir `diagnostics`: acotarlo impide que otro programa
+    /// acotado muestre el mismo diálogo para leer la salud del sistema.
+    #[test]
+    fn solo_lince_puede_pedir_el_diagnostico() {
+        let mut otros = 0;
+        for (binary, scope) in SCOPED_BINARIES {
+            if binary != "/usr/bin/vasak-assistant" {
+                otros += 1;
+                assert!(!scope.contains(&"diagnostics"), "{binary}");
+                assert!(!may_request(binary, "diagnostics"), "{binary}");
+            }
+        }
+        assert!(
+            otros > 0,
+            "hace falta otro binario acotado para el caso negativo"
+        );
+        assert!(!may_request("/usr/bin/vasak-mail", "diagnostics"));
+        assert!(!may_request("/usr/bin/vasak-file-manager", "diagnostics"));
+        assert!(!may_request("/usr/bin/vasak-settings", "diagnostics"));
+    }
 }
 
 #[cfg(test)]
@@ -2026,6 +2085,7 @@ mod scope_tests {
         assert!(may_request(lince, "store.contacts"));
         assert!(may_request(lince, "files"));
         assert!(may_request(lince, "web"));
+        assert!(may_request(lince, "diagnostics"));
         assert!(!may_request(lince, "account.email"));
         assert!(!may_request(lince, "account.calendar"));
         assert!(!may_request(lince, "account.contacts"));
