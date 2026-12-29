@@ -326,7 +326,9 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
     // archivos (consentimiento grueso; el alcance fino —qué carpetas— lo lleva
     // la config de Lince, no este permiso). `web` es su habilidad web —buscar en
     // la web y leer páginas por cuenta de la persona—, del mismo tipo que
-    // `files`: consentimiento y visibilidad, no una frontera.
+    // `files`: consentimiento y visibilidad, no una frontera. `diagnostics` es su
+    // habilidad de diagnóstico —leer la salud del sistema para explicarla—, del
+    // mismo tipo que `files` y `web`.
     (
         "/usr/bin/vasak-assistant",
         &[
@@ -335,6 +337,7 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
             "store.contacts",
             "files",
             "web",
+            "diagnostics",
         ],
     ),
 ];
@@ -687,6 +690,18 @@ pub enum Resource {
     /// concedido es la verificación del lado de Lince, no este permiso
     /// (`is_enforceable` es falso).
     Web,
+    /// Leer los datos de salud del sistema que Lince necesita para
+    /// diagnosticarlo: unidades que fallaron, caídas registradas y las rutas de
+    /// los ejecutables involucrados (la habilidad de diagnóstico del asistente).
+    ///
+    /// Como `files` y `web`, es **consentimiento y visibilidad, no una
+    /// frontera**: no lo sirve ningún demonio que se pueda confiar para cortar el
+    /// acceso —lo lee Lince del servicio de salud del sistema, que entrega esos
+    /// datos a cualquier proceso de la sesión—. Negarlo apaga el camino de
+    /// diagnóstico de Lince; que la lectura quede dentro de lo concedido es la
+    /// verificación del lado del asistente, no este permiso (`is_enforceable` es
+    /// falso).
+    Diagnostics,
     /// Access to one capability of the user's online accounts.
     #[serde(rename = "account")]
     Account(AccountResource),
@@ -825,6 +840,7 @@ impl Resource {
                 | Resource::Network
                 | Resource::Files
                 | Resource::Web
+                | Resource::Diagnostics
                 | Resource::SecondScreen
                 // `input` lo consulta `vasak-connect` antes de inyectar entrada
                 // del teléfono pareado, así que negarlo corta esa inyección y
@@ -874,6 +890,7 @@ impl Resource {
             Resource::Network => "network".into(),
             Resource::Files => "files".into(),
             Resource::Web => "web".into(),
+            Resource::Diagnostics => "diagnostics".into(),
             Resource::Account(capability) => format!("account.{}", capability.as_id()),
             Resource::Store(area) => format!("store.{}", area.as_id()),
         }
@@ -899,6 +916,7 @@ impl Resource {
             "network" => Some(Resource::Network),
             "files" => Some(Resource::Files),
             "web" => Some(Resource::Web),
+            "diagnostics" => Some(Resource::Diagnostics),
             _ => None,
         }
     }
@@ -2020,7 +2038,8 @@ mod scope_tests {
                     "store.calendar",
                     "store.contacts",
                     "files",
-                    "web"
+                    "web",
+                    "diagnostics"
                 ][..]
             )
         );
