@@ -731,7 +731,16 @@ impl<M: MotorBpf> Enforcer<M> {
     pub fn reconciliar(&mut self, deseados: &HashMap<u32, u32>) -> Vec<String> {
         let mut errores = Vec::new();
         for (&pid, &uid) in deseados {
-            if !self.marcados.contains_key(&pid) {
+            // Re-bloqueamos si el pid no está marcado, o si lo está pero con OTRO
+            // uid. El uid importa porque desde que `limpiar` conserva el marcador
+            // cuando el borrado del mapa falla de verdad, un pid puede quedar
+            // marcado con el uid viejo de un proceso que ya salió. Si el kernel
+            // recicla ese pid para un proceso de otro uid y el usuario pide
+            // cortarlo, un chequeo sólo por pid saltearía el corte —la clave BPF
+            // marcada es la del uid viejo, que no alcanza al proceso nuevo— y la
+            // red quedaría abierta pese a lo pedido (fail-open). `bloquear`
+            // escribe la clave del uid nuevo y actualiza el marcador.
+            if self.marcados.get(&pid) != Some(&uid) {
                 if let Err(e) = self.bloquear(uid, pid) {
                     errores.push(e);
                 }
@@ -1517,6 +1526,40 @@ mod tests {
         assert!(errores.is_empty(), "el reintento tiene éxito: {errores:?}");
         assert_eq!(e.marcados(), 0);
         assert_eq!(e.firewall.motor.quitados, vec![clave(1000, 42)]);
+    }
+
+    /// Fail-closed ante un pid reciclado: si una limpieza falló de verdad, el
+    /// marcador `pid -> uid viejo` sigue en pie. Si el kernel recicla ese pid para
+    /// un proceso de otro uid y se pide cortarlo, `reconciliar` tiene que volver a
+    /// bloquear con el uid nuevo; mirar sólo el pid lo salteaba y el proceso nuevo
+    /// quedaba con red pese a lo pedido.
+    #[test]
+    fn reconciliar_rebloquea_un_pid_reciclado_bajo_otro_uid() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar con el uid viejo");
+        // El pid sobra y su limpieza falla de verdad: queda marcado con el uid viejo.
+        let errores = e.reconciliar(&HashMap::new());
+        assert!(!errores.is_empty());
+        assert_eq!(e.marcados(), 1);
+
+        // El pid vuelve reciclado bajo otro uid y se pide cortarlo.
+        let mut deseados = HashMap::new();
+        deseados.insert(42u32, 2000u32);
+        let errores = e.reconciliar(&deseados);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.firewall
+                .motor
+                .insertados
+                .contains(&(clave(2000, 42), DENY)),
+            "tiene que escribir la clave del uid nuevo: {:?}",
+            e.firewall.motor.insertados
+        );
+        assert_eq!(e.marcados(), 1);
     }
 
     /// Guarda del caso éxito: «clave ausente» (ENOENT) es éxito para `unblock`, así
