@@ -60,7 +60,7 @@ pub mod mapa;
 pub mod registro;
 pub mod resolver;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 
 use aya::maps::{HashMap as BpfHashMap, MapError};
@@ -757,6 +757,12 @@ impl<M: MotorBpf> Enforcer<M> {
     /// muerto o reciclado: al primero se le conserva el bloqueo de dominio, al
     /// segundo se lo limpia entero (#150). Ver el loop de sobrantes.
     ///
+    /// El barrido considera sobrantes no sólo a los pids con corte total
+    /// (`marcados`) sino también a los enrolados por dominio (`dominio`): así un
+    /// pid de dominio que murió sin su evento Exit no deja colgado su bloqueo M2,
+    /// que ningún otro candidato del barrido alcanzaría una vez que perdió su
+    /// marcador de corte total.
+    ///
     /// Devuelve los errores que hubo, sin cortar: un pid que no se pudo marcar no
     /// debe impedir marcar los demás. El llamador los registra ruidoso.
     pub fn reconciliar(
@@ -781,22 +787,33 @@ impl<M: MotorBpf> Enforcer<M> {
                 }
             }
         }
-        let sobrantes: Vec<u32> = self
+        // Candidatos a limpiar: los pids con corte total M0 (`marcados`) y también
+        // los enrolados por dominio M2 (`dominio`), menos los que siguen en
+        // `deseados`. Incluir los de dominio es lo que permite reapear el M2 de un
+        // pid de dominio que murió sin que llegara su evento Exit: si no, al
+        // bajarle el corte total se lo saca de `marcados` y su enrolado de dominio
+        // quedaría fuera de todo candidato del barrido, colgado —y con el pid
+        // reciclado, cortándole la red a un proceso ajeno— hasta su próximo
+        // exec/exit (#150, hallazgo de CodeRabbit). Se deduplica con un conjunto:
+        // un pid puede estar en las dos tablas.
+        let sobrantes: BTreeSet<u32> = self
             .marcados
             .keys()
+            .chain(self.dominio.keys())
             .copied()
             .filter(|pid| !deseados.contains_key(pid))
             .collect();
         for pid in sobrantes {
-            // Un sobrante con enrolado de dominio que sigue VIVO y con la MISMA
-            // identidad (uid y ejecutable) sólo perdió el corte total M0: su regla
-            // de dominio sigue vigente, así que se le baja únicamente el
-            // kill-switch y se le conserva el bloqueo M2 (#150). Si salió, o si el
-            // pid fue reciclado por otra identidad, se limpia entero —las dos
+            // Un candidato con enrolado de dominio que sigue VIVO y con la MISMA
+            // identidad (uid y ejecutable) sólo perdió el corte total M0 (o nunca
+            // lo tuvo): su regla de dominio sigue vigente, así que se le baja
+            // únicamente el kill-switch y se le conserva el bloqueo M2 (#150) —si
+            // no estaba marcado, `desmarcar_kill_switch` no hace nada—. Si salió, o
+            // si el pid fue reciclado por otra identidad, se limpia entero —las dos
             // capas—, como en la salida del proceso: un reciclado heredaría si no
-            // un corte de dominio ajeno. Un sobrante sin enrolado de dominio no
-            // tiene M2 que conservar, así que `limpiar` y `desmarcar_kill_switch`
-            // hacen lo mismo y se usa `limpiar`.
+            // un corte de dominio ajeno. Un candidato sin enrolado de dominio (sólo
+            // marcado) no tiene M2 que conservar, así que `limpiar` y
+            // `desmarcar_kill_switch` hacen lo mismo y se usa `limpiar`.
             let conservar_m2 = match (self.dominio.get(&pid), vivos.get(&pid)) {
                 (Some(dom), Some((uid_vivo, exe_vivo))) => {
                     dom.uid == *uid_vivo && dom.binary == *exe_vivo
@@ -1912,6 +1929,72 @@ mod tests {
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.marcados(), 0);
         assert_eq!(e.dominio_marcados(), 0, "el reciclado no hereda el dominio");
+        assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
+    }
+
+    /// #150 (CodeRabbit): un pid enrolado SÓLO por dominio (sin corte total M0) que
+    /// murió sin su evento Exit tiene que perder su M2 en el barrido: sus IPs salen
+    /// del mapa de dominio, su clave sale de `FORCE_RESOLVER` y deja de figurar.
+    #[test]
+    fn reconciliar_limpia_el_dominio_de_un_pid_de_dominio_solo_que_murio() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+        assert_eq!((e.marcados(), e.dominio_marcados()), (0, 1));
+
+        let errores = e.reconciliar(&HashMap::new(), &HashMap::new());
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.dominio_marcados(), 0, "el muerto no deja enrolado");
+        assert_eq!(
+            e.motor().quitados_ip,
+            vec![(clave(1000, 42), a)],
+            "sus IPs salen de DOMAIN_BLOCKED"
+        );
+        assert_eq!(
+            e.motor().desforzados,
+            vec![clave(1000, 42)],
+            "su clave sale de FORCE_RESOLVER"
+        );
+    }
+
+    /// Cara complementaria: un pid de dominio solo que sigue VIVO con la misma
+    /// identidad conserva su M2 (IPs y forzado) al reconciliar.
+    #[test]
+    fn reconciliar_conserva_el_dominio_de_un_pid_de_dominio_solo_vivo_y_con_la_misma_identidad() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/app"));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.dominio_marcados(), 1, "sigue enrolado por dominio");
+        assert_eq!(e.ips_dominio(42), Some(vec![a]));
+        assert!(
+            e.motor().quitados_ip.is_empty(),
+            "{:?}",
+            e.motor().quitados_ip
+        );
+        assert!(
+            e.motor().desforzados.is_empty(),
+            "{:?}",
+            e.motor().desforzados
+        );
+    }
+
+    /// Un pid de dominio solo cuyo pid fue reciclado por otra identidad se limpia
+    /// entero: no hereda el corte de dominio ajeno.
+    #[test]
+    fn reconciliar_limpia_el_dominio_de_un_pid_de_dominio_solo_reciclado() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/otro"));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.dominio_marcados(), 0);
         assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
     }
 
