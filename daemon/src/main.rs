@@ -773,22 +773,70 @@ impl PermissionService {
         // Olvidar sólo este recurso de este programa. `forget` (entero) borraría
         // las demás decisiones; acá se saca una sola, para que el próximo chequeo
         // quede `Unknown` y vuelva a preguntar sin perder lo demás.
-        let _guard = self.write_lock.lock().await;
-        // Un re-pedido es un reset (#133): sube la generación bajo el mismo lock
-        // que `decide` usa para grabar, para que cualquier diálogo abierto de este
-        // recurso descarte su respuesta. Se sube siempre, incluso si no había
-        // decisión que olvidar: el diálogo pudo haber dejado el recurso en
-        // `Unknown` sin que forget_resource tenga nada que sacar, y su respuesta
-        // igual tiene que caer.
-        self.bump_generacion(uid, binary_path, resource_id);
-        let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
-        // La decisión efectiva previa, ANTES de olvidar. Sólo si era una decisión
-        // REAL (presente y ≠ `Unknown`) el olvido mueve el veredicto y hay algo que
-        // avisar; es el mismo predicado que usa `decided_resources` en el camino de
-        // olvidar-el-programa-entero.
-        let previa = policy.decision(binary_path, resource_id);
-        if policy.forget_resource(binary_path, resource_id) {
-            self.store.save(uid, &policy).map_err(FdoError::Failed)?;
+        // Si olvidar este recurso vuelve a tocar el cortafuegos de red se decide y
+        // se fija dentro del `write_lock`, pero el barrido de pids vivos y el aviso
+        // corren después de soltarlo.
+        let previa;
+        let olvidó;
+        let estaba_cortado;
+        {
+            let _guard = self.write_lock.lock().await;
+            // Un re-pedido es un reset (#133): sube la generación bajo el mismo lock
+            // que `decide` usa para grabar, para que cualquier diálogo abierto de este
+            // recurso descarte su respuesta. Se sube siempre, incluso si no había
+            // decisión que olvidar: el diálogo pudo haber dejado el recurso en
+            // `Unknown` sin que forget_resource tenga nada que sacar, y su respuesta
+            // igual tiene que caer.
+            self.bump_generacion(uid, binary_path, resource_id);
+            let mut policy = self.store.load(uid).map_err(FdoError::Failed)?;
+            // La decisión efectiva previa, ANTES de olvidar. Sólo si era una decisión
+            // REAL (presente y ≠ `Unknown`) el olvido mueve el veredicto y hay algo que
+            // avisar; es el mismo predicado que usa `decided_resources` en el camino de
+            // olvidar-el-programa-entero.
+            previa = policy.decision(binary_path, resource_id);
+            // ¿Había una denegación de red guardada para ESTE recurso? La red no vive
+            // en el perfil de AppArmor sino en el cortafuegos eBPF, y `forget_resource`
+            // sólo mueve la decisión a `Unknown`: si no se retira el corte, re-pedir la
+            // red deja la decisión en `Unknown` pero la red del programa sigue cortada
+            // (#145), igual que el gap que #143 cerró en `olvidar_programa`. Sólo
+            // `network` deja un corte, y sólo `Denied` lo deja puesto —M0 es
+            // default-allow—, así que los demás recursos y `Allowed`/`Unknown` no
+            // tienen nada que retirar. Se mira antes del `forget_resource`.
+            estaba_cortado = resource_id == "network" && previa == Decision::Denied;
+            olvidó = policy.forget_resource(binary_path, resource_id);
+            if olvidó {
+                self.store.save(uid, &policy).map_err(FdoError::Failed)?;
+                // Si el olvido quedó persistido y había un corte de red, se retira acá
+                // —`Unknown` no corta— DENTRO de la misma sección crítica que el save,
+                // igual que `guardar_red`/`olvidar_programa`, para que el conjunto no
+                // diverja de la decisión persistida bajo concurrencia (#142). El
+                // barrido de los pids vivos se hace fuera del lock. Si el save falló se
+                // propaga el error y el corte queda intacto: no se retira el de un
+                // olvido que no llegó a persistirse.
+                if estaba_cortado {
+                    firewall::enrolar::fijar(&self.red, uid, binary_path, false);
+                }
+                tracing::info!(
+                    "Re-pedido de '{resource_id}' por {binary_path} (usuario {uid}); \
+                     se olvidó la decisión anterior, el próximo chequeo vuelve a preguntar"
+                );
+            } else {
+                // No había nada que olvidar: ya estaba en `Unknown`, así que el
+                // próximo chequeo iba a preguntar igual. Se deja constancia y no se
+                // reescribe el archivo.
+                tracing::info!(
+                    "Re-pedido de '{resource_id}' por {binary_path} (usuario {uid}); \
+                     no había decisión que olvidar"
+                );
+            }
+        }
+
+        if olvidó {
+            // Fuera del `write_lock`: descorta los pids vivos del programa contra el
+            // conjunto ya fijado, sólo si había un corte de red que retirar (#145).
+            if estaba_cortado {
+                self.resincronizar_red_viva().await;
+            }
             // Olvidar una decisión real la devolvió a `Unknown`: es un cambio
             // persistido, así que se avisa en vivo (#4) con el uid del llamante,
             // igual que `set_permission` (ver `avisar_cambio`). Se emite SÓLO si la
@@ -796,29 +844,16 @@ impl PermissionService {
             // veredicto en `Unknown` y el emit sería redundante. Hoy ese caso no es
             // alcanzable —todo lo que se graba pasa por `from_answer` (Allowed/Denied)
             // o `record_observed_block` (Denied)—, pero el gate queda defensivo y
-            // coherente con el camino entero. La rama `else` tampoco avisa: ahí no
-            // había nada que olvidar, el recurso ya estaba en `Unknown`.
+            // coherente con el camino entero.
             //
-            // `network` se excluye del aviso acá por lo mismo que en
-            // `olvidar_programa`: este camino no reconcilia el corte del cortafuegos
-            // (gap preexistente, issues #142/#143), así que emitir `network` sería
-            // una señal engañosa —el suscriptor re-consulta, ve `Unknown`, pero el
-            // corte sigue—. Se reactiva cuando ese gap se cierre.
-            if previa != Decision::Unknown && resource_id != "network" {
+            // `network` se emite como los demás: antes se suprimía porque este camino
+            // no reconciliaba el corte del cortafuegos y el aviso era engañoso (el
+            // suscriptor veía `Unknown` con la red todavía cortada); cerrado ese gap
+            // (#145), el aviso vuelve a ser fiel y `vasak-connect` re-consulta sobre un
+            // estado ya consistente.
+            if previa != Decision::Unknown {
                 Self::avisar_cambio(connection, uid, resource_id, &Ok(())).await;
             }
-            tracing::info!(
-                "Re-pedido de '{resource_id}' por {binary_path} (usuario {uid}); \
-                 se olvidó la decisión anterior, el próximo chequeo vuelve a preguntar"
-            );
-        } else {
-            // No había nada que olvidar: ya estaba en `Unknown`, así que el
-            // próximo chequeo iba a preguntar igual. Se deja constancia y no se
-            // reescribe el archivo.
-            tracing::info!(
-                "Re-pedido de '{resource_id}' por {binary_path} (usuario {uid}); \
-                 no había decisión que olvidar"
-            );
         }
         Ok(())
     }
@@ -5272,15 +5307,155 @@ mod tests_reask {
         assert!(senales_en(flujo, &servicio).await.is_empty());
     }
 
-    /// Volver a pedir `network` no avisa: ese camino no reconcilia el corte del
-    /// cortafuegos, así que la señal sería engañosa. Con una decisión real
-    /// (`Denied`) el único freno es la exclusión de `network`.
+    /// #145: volver a pedir `network` con una denegación guardada avisa de `network`.
+    /// Antes se suprimía porque este camino no reconciliaba el corte del cortafuegos;
+    /// cerrado el gap, la señal es fiel. Sin el fix (con `&& resource_id != "network"`)
+    /// no llegaba ninguna señal.
     #[tokio::test]
-    async fn volver_a_pedir_network_no_emite_permission_changed() {
+    async fn volver_a_pedir_network_denegada_emite_permission_changed() {
         let dir = tempfile::tempdir().unwrap();
         let service = servicio_con_almacen(&dir);
         let binary = "/usr/bin/vasak-connect";
-        con_decision(&service, 1000, binary, "network", Decision::Denied);
+        service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .reask(&servicio, 1000, binary, "network", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        assert_eq!(
+            senales_en(flujo, &servicio).await,
+            vec![(1000, "network".to_string())]
+        );
+    }
+
+    /// #145, funcional: volver a pedir `network` con la red denegada y cortada deja
+    /// la decisión en `Unknown` Y retira el corte. Sin el fix la política quedaba en
+    /// `Unknown` pero el conjunto del cortafuegos seguía cortando la red.
+    #[tokio::test]
+    async fn volver_a_pedir_network_denegada_retira_el_corte() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/home/x/h.AppImage";
+        service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        assert!(firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+        let (servicio, _oyente) = par_de_conexiones().await;
+
+        service
+            .reask(&servicio, 1000, binary, "network", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        let policy = service.store.load(1000).unwrap();
+        assert_eq!(policy.decision(binary, "network"), Decision::Unknown);
+        assert!(
+            !firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+            "re-pedir la red tenía que retirar el corte"
+        );
+    }
+
+    /// #145: el retiro del corte es sólo del programa y del usuario re-pedidos; el
+    /// corte de otro programa del mismo usuario y el del mismo programa bajo otro
+    /// usuario quedan intactos.
+    #[tokio::test]
+    async fn volver_a_pedir_network_solo_retira_el_corte_de_ese_programa_y_usuario() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/home/x/i.AppImage";
+        let otro = "/home/x/j.AppImage";
+        service
+            .guardar_red(1000, binary.into(), false)
+            .await
+            .unwrap();
+        firewall::enrolar::fijar(&service.red, 1000, otro, true);
+        firewall::enrolar::fijar(&service.red, 1001, binary, true);
+        let (servicio, _oyente) = par_de_conexiones().await;
+
+        service
+            .reask(&servicio, 1000, binary, "network", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        assert!(!firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+        assert!(firewall::enrolar::esta_cortado(&service.red, 1000, otro));
+        assert!(firewall::enrolar::esta_cortado(&service.red, 1001, binary));
+    }
+
+    /// #145, no regresión: volver a pedir OTRO recurso (cámara, denegada o
+    /// concedida) no toca el cortafuegos; el corte de red del mismo binario queda.
+    /// Clava que `estaba_cortado` sólo vale para `network`.
+    #[tokio::test]
+    async fn volver_a_pedir_otro_recurso_no_retira_el_corte_de_red() {
+        for previa in [Decision::Denied, Decision::Allowed] {
+            let dir = tempfile::tempdir().unwrap();
+            let service = servicio_con_almacen(&dir);
+            let binary = "/usr/bin/vasak-connect";
+            con_decision(&service, 1000, binary, "camera", previa);
+            service
+                .guardar_red(1000, binary.into(), false)
+                .await
+                .unwrap();
+            let (servicio, _oyente) = par_de_conexiones().await;
+
+            service
+                .reask(&servicio, 1000, binary, "camera", Instant::now())
+                .await
+                .expect("el re-pedido tiene que pasar");
+
+            let policy = service.store.load(1000).unwrap();
+            assert_eq!(policy.decision(binary, "camera"), Decision::Unknown);
+            assert!(
+                firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+                "re-pedir la cámara ({previa:?}) no tiene que tocar el corte de red"
+            );
+            assert_eq!(policy.decision(binary, "network"), Decision::Denied);
+        }
+    }
+
+    /// #145, no regresión: volver a pedir `network` que estaba `Allowed` (sin corte)
+    /// sale bien, no corta nada y avisa para que el suscriptor refresque.
+    #[tokio::test]
+    async fn volver_a_pedir_network_permitida_no_corta_y_avisa() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/home/x/k.AppImage";
+        service
+            .guardar_red(1000, binary.into(), true)
+            .await
+            .unwrap();
+        let (servicio, oyente) = par_de_conexiones().await;
+        let flujo = zbus::MessageStream::from(&oyente);
+
+        service
+            .reask(&servicio, 1000, binary, "network", Instant::now())
+            .await
+            .expect("el re-pedido tiene que pasar");
+
+        let policy = service.store.load(1000).unwrap();
+        assert_eq!(policy.decision(binary, "network"), Decision::Unknown);
+        assert!(!firewall::enrolar::esta_cortado(&service.red, 1000, binary));
+        assert_eq!(
+            senales_en(flujo, &servicio).await,
+            vec![(1000, "network".to_string())]
+        );
+    }
+
+    /// #145, no regresión: volver a pedir `network` sin decisión guardada no avisa
+    /// ni toca el cortafuegos (un corte ajeno a la política queda intacto).
+    #[tokio::test]
+    async fn volver_a_pedir_network_sin_decision_no_avisa_ni_toca_el_cortafuegos() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = servicio_con_almacen(&dir);
+        let binary = "/home/x/l.AppImage";
+        firewall::enrolar::fijar(&service.red, 1000, binary, true);
         let (servicio, oyente) = par_de_conexiones().await;
         let flujo = zbus::MessageStream::from(&oyente);
 
@@ -5290,6 +5465,53 @@ mod tests_reask {
             .expect("el re-pedido tiene que pasar");
 
         assert!(senales_en(flujo, &servicio).await.is_empty());
+        assert!(
+            firewall::enrolar::esta_cortado(&service.red, 1000, binary),
+            "sin decisión de red no hay corte que retirar"
+        );
+    }
+
+    /// #145: el barrido de pids vivos no se puede ejercer sin un enforcer BPF, así
+    /// que se vigila en la fuente. `fijar(.., false)` cae tras el `save`, dentro del
+    /// `write_lock` y condicionado a `estaba_cortado`; `resincronizar_red_viva`
+    /// corre DESPUÉS de soltar el lock y también bajo `estaba_cortado`.
+    #[test]
+    fn reask_retira_el_corte_dentro_del_lock_y_resincroniza_fuera() {
+        let cuerpo = cuerpo_de("async fn reask(");
+        let lock = cuerpo.find("write_lock.lock()").expect("el lock");
+        let guardado = cuerpo.find("self.store.save(").expect("el guardado");
+        let fijar = cuerpo
+            .find("enrolar::fijar(&self.red, uid, binary_path, false)")
+            .expect("el retiro del corte");
+        let resync = cuerpo
+            .find("self.resincronizar_red_viva()")
+            .expect("el barrido de pids vivos");
+        let aviso = cuerpo.find("Self::avisar_cambio(").expect("el aviso");
+        assert!(lock < guardado && guardado < fijar, "fijar va tras el save");
+        assert!(fijar < resync, "el barrido va después de fijar");
+        assert!(resync < aviso, "el aviso va tras reconciliar");
+        // `fijar` queda bajo el lock: el bloque del lock cierra antes del barrido.
+        let entre = &cuerpo[fijar..resync];
+        assert!(
+            entre.contains("\n        }\n"),
+            "el write_lock se suelta entre `fijar` y el barrido"
+        );
+        assert!(
+            cuerpo[fijar - 80..fijar].contains("estaba_cortado"),
+            "el retiro sólo corre si había corte"
+        );
+        assert!(
+            cuerpo[resync - 80..resync].contains("estaba_cortado"),
+            "el barrido sólo corre si había corte"
+        );
+        assert!(
+            cuerpo.contains(r#"resource_id == "network" && previa == Decision::Denied"#),
+            "sólo `network` denegada deja un corte que retirar"
+        );
+        assert!(
+            !cuerpo.contains(r#"resource_id != "network""#),
+            "el aviso de `network` no se suprime"
+        );
     }
 
     /// Bloqueante 2: volver a pedir un recurso concedido lo deja en `Unknown` y
