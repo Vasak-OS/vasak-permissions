@@ -500,8 +500,16 @@ impl<M: MotorBpf> Enforcer<M> {
                 tracing::warn!("Cortafuegos (forzar resolvedor): al limpiar el pid {pid}: {e}");
             }
         }
-        if let Some(uid) = self.marcados.remove(&pid) {
+        // Sólo sacamos el pid de `marcados` cuando el `unblock` tiene éxito. El
+        // ENOENT de «la clave no estaba» ya lo trata `unblock` como éxito (ver
+        // [`es_clave_ausente`]), así que acá un `Err` es un fallo real del borrado
+        // del mapa BPF: el pid sigue cortado de verdad. Dejarlo marcado —no
+        // quitarlo— hace que un barrido posterior ([`Self::reconciliar`]) lo
+        // reintente, en vez de que el corte quede pegado hasta que el proceso
+        // salga. Fail-closed: ante la duda, el pid queda cortado y marcado.
+        if let Some(&uid) = self.marcados.get(&pid) {
             self.firewall.unblock(uid, pid)?;
+            self.marcados.remove(&pid);
         }
         Ok(())
     }
@@ -1451,6 +1459,78 @@ mod tests {
         // El primer insert falla (MotorFalso falla una vez), el segundo entra.
         assert_eq!(errores.len(), 1);
         assert_eq!(e.marcados(), 1);
+    }
+
+    /// El `MapError` de un fallo real del borrado del mapa (no «clave ausente»):
+    /// `bpf_map_delete_elem` falla con `EPERM`.
+    fn error_borrado_real() -> MapError {
+        MapError::SyscallError(SyscallError {
+            call: "bpf_map_delete_elem",
+            io_error: IoError::from_raw_os_error(libc::EPERM),
+        })
+    }
+
+    /// Fail-closed: si el `unblock` falla de verdad (el pid sigue cortado en el
+    /// mapa), el pid **sigue marcado** para que un barrido posterior lo reintente,
+    /// y el error sube. Sacarlo antes dejaba el corte pegado hasta que el proceso
+    /// saliera.
+    #[test]
+    fn limpiar_con_unblock_que_falla_de_verdad_deja_el_pid_marcado() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+        assert_eq!(e.marcados(), 1);
+
+        assert!(e.limpiar(42).is_err(), "un fallo real tiene que subir");
+        assert_eq!(
+            e.marcados(),
+            1,
+            "el pid sigue cortado en el mapa: tiene que seguir marcado para reintentar"
+        );
+        assert!(e.firewall.motor.quitados.is_empty());
+    }
+
+    /// Un barrido posterior reintenta el pid que no se pudo limpiar: la primera
+    /// pasada falla y lo deja marcado; la segunda (el motor ya no falla) lo saca.
+    #[test]
+    fn un_reconciliar_posterior_reintenta_el_pid_que_no_se_pudo_limpiar() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        let mut deseados = HashMap::new();
+        deseados.insert(42u32, 1000u32);
+        assert!(e.reconciliar(&deseados).is_empty());
+        assert_eq!(e.marcados(), 1);
+
+        // El pid deja de ser deseado: es un sobrante y hay que limpiarlo.
+        let ninguno = HashMap::new();
+        let errores = e.reconciliar(&ninguno);
+        assert!(!errores.is_empty(), "la primera limpieza falla de verdad");
+        assert_eq!(e.marcados(), 1, "queda marcado para el próximo barrido");
+
+        let errores = e.reconciliar(&ninguno);
+        assert!(errores.is_empty(), "el reintento tiene éxito: {errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.firewall.motor.quitados, vec![clave(1000, 42)]);
+    }
+
+    /// Guarda del caso éxito: «clave ausente» (ENOENT) es éxito para `unblock`, así
+    /// que `limpiar` saca el pid igual y no retiene de más.
+    #[test]
+    fn limpiar_con_clave_ausente_saca_el_pid() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_clave_ausente()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+        e.limpiar(42).expect("clave ausente es éxito");
+        assert_eq!(e.marcados(), 0);
     }
 
     // ── Enforcer: bloqueo por dominio (M2) ────────────────────────────────────
