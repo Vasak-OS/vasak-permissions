@@ -210,43 +210,71 @@ pub fn atender_evento<M: MotorBpf>(ctx: &Contexto<M>, evento: Evento, pid: u32) 
 
 /// Las dos fotos de `/proc` que [`barrer_proc`] arma para
 /// [`super::Enforcer::reconciliar`]: el **estado deseado** (`pid → uid` de los
-/// cortados) y los **pids vivos** con su identidad (`pid → (uid, exe)`).
-type FotoProc = (HashMap<u32, u32>, HashMap<u32, (u32, String)>);
+/// cortados) y el conjunto de **pids vivos** (los que tienen entrada `/proc/PID`).
+type FotoProc = (HashMap<u32, u32>, HashSet<u32>);
 
 /// Barre `/proc` y devuelve dos fotos para [`super::Enforcer::reconciliar`]: el
 /// **estado deseado** (`pid → uid` de los procesos vivos cuyo ejecutable está
-/// cortado para su uid) y el conjunto de **pids vivos** con su identidad
-/// (`pid → (uid, exe)`). La segunda la usa `reconciliar` para distinguir, entre
-/// sus sobrantes, un pid vivo que sólo perdió el corte total —al que hay que
-/// conservarle el bloqueo de dominio— de uno muerto o reciclado —al que hay que
-/// limpiar entero— (#150). Se arma de la misma pasada: `identidad_de` ya se
-/// calcula para cada entrada. La usan el barrido inicial al arrancar y la
-/// resincronización cuando el usuario cambia el switch.
+/// cortado para su uid) y el conjunto de **pids vivos** (todo pid con entrada
+/// `/proc/PID`). El segundo lo usa `reconciliar` para distinguir, entre sus
+/// sobrantes, un pid que sigue vivo —al que hay que conservarle el bloqueo de
+/// dominio (#150)— de uno muerto —al que hay que limpiar entero—. La liveness es
+/// la **existencia del directorio `/proc/PID`**, no la del ejecutable: un líder
+/// multihilo cuyo hilo principal ya salió deja `/proc/PID` (entrada zombie) pero
+/// `/proc/PID/exe` da `ENOENT`, y ese proceso sigue vivo; mirar el ejecutable lo
+/// tomaría por muerto y le bajaría el dominio estando vivo. La usan el barrido
+/// inicial al arrancar y la resincronización cuando el usuario cambia el switch.
 ///
 /// Devuelve `None` si no se pudo **enumerar** `/proc` (el `read_dir` falló): una
 /// foto vacía no se distingue de «no hay ningún proceso vivo», y
 /// [`super::Enforcer::reconciliar`] la leería como que todo lo marcado sobra y le
 /// bajaría el corte —fail-open: la red de los cortados se reabriría sólo porque
 /// `/proc` no se pudo leer—. Mejor no entregar foto; el llamador saltea el
-/// reconcile esa vuelta. Una entrada suelta ilegible (un pid que salió entre el
-/// `read_dir` y el `identidad_de`) sí se saltea: es un proceso que ya no está, no
+/// reconcile esa vuelta. Lo mismo si el iterador de `ReadDir` devuelve un error a
+/// mitad del escaneo (un `getdents` fallido tras abrir el directorio): la foto
+/// quedaría **parcial** —faltarían los procesos no escaneados— y una foto parcial
+/// es tan inservible como una vacía, así que también se devuelve `None`. Una
+/// entrada suelta ilegible (un pid que salió entre el `read_dir` y el
+/// `identidad_de`) sí se saltea con `continue`: es un proceso que ya no está, no
 /// una foto inservible.
 pub fn barrer_proc(red: &RedCortada) -> Option<FotoProc> {
+    barrer_proc_con(red, identidad_de)
+}
+
+/// El cuerpo de [`barrer_proc`] con la lectura de identidad inyectable, para que
+/// las pruebas puedan forzar que `identidad` falle sobre un pid **vivo** —el caso
+/// del líder multihilo zombie, imposible de montar sobre el `/proc` real— y
+/// comprobar que ese pid igual queda en `vivos`. En producción recibe
+/// [`identidad_de`].
+fn barrer_proc_con<F>(red: &RedCortada, identidad: F) -> Option<FotoProc>
+where
+    F: Fn(u32) -> Option<(u32, String)>,
+{
     let mut deseados = HashMap::new();
-    let mut vivos = HashMap::new();
+    let mut vivos = HashSet::new();
     let entradas = std::fs::read_dir("/proc").ok()?;
-    for entrada in entradas.flatten() {
+    for entrada in entradas {
+        // Un error del iterador es una enumeración incompleta de `/proc`, no una
+        // entrada que se pueda saltear: se descarta la foto entera (parcial =
+        // inservible) para no tratar como sobrantes a los procesos que faltaron.
+        let Ok(entrada) = entrada else {
+            return None;
+        };
         let Ok(nombre) = entrada.file_name().into_string() else {
             continue;
         };
         let Ok(pid) = nombre.parse::<u32>() else {
             continue; // no es un pid: `/proc/self`, `/proc/stat`, …
         };
-        if let Some((uid, exe)) = identidad_de(pid) {
+        // El directorio `/proc/PID` existe ⇒ el pid está vivo. Se anota ANTES de
+        // `identidad`, que puede fallar para un proceso vivo (líder multihilo
+        // zombie: `/proc/PID/exe` da `ENOENT`): la liveness no depende de poder
+        // leer el ejecutable.
+        vivos.insert(pid);
+        if let Some((uid, exe)) = identidad(pid) {
             if esta_cortado(red, uid, &exe) {
                 deseados.insert(pid, uid);
             }
-            vivos.insert(pid, (uid, exe));
         }
     }
     Some((deseados, vivos))
@@ -390,10 +418,9 @@ mod tests {
             Some(&mi_uid()),
             "el proceso de la prueba tenía que aparecer como cortado"
         );
-        assert_eq!(
-            vivos.get(&std::process::id()),
-            Some(&(mi_uid(), mi_exe())),
-            "y figurar entre los vivos con su identidad (uid, ejecutable)"
+        assert!(
+            vivos.contains(&std::process::id()),
+            "y figurar entre los vivos"
         );
     }
 
@@ -403,11 +430,26 @@ mod tests {
     fn barrer_proc_lista_como_vivo_al_proceso_no_cortado() {
         let (deseados, vivos) = barrer_proc(&red_vacia()).expect("/proc se tenía que poder leer");
         assert!(!deseados.contains_key(&std::process::id()));
-        assert_eq!(
-            vivos.get(&std::process::id()),
-            Some(&(mi_uid(), mi_exe())),
+        assert!(
+            vivos.contains(&std::process::id()),
             "un proceso vivo no cortado igual tiene que figurar en la foto de vivos"
         );
+    }
+
+    /// Líder multihilo zombie: `/proc/PID` existe pero su ejecutable es ilegible
+    /// (la identidad falla). La liveness viene de la entrada `/proc/PID`, no de
+    /// poder leer el ejecutable: el pid igual queda en `vivos`, aunque no en `deseados`.
+    #[test]
+    fn barrer_proc_cuenta_como_vivo_al_pid_cuyo_ejecutable_es_ilegible() {
+        let red = red_vacia();
+        fijar(&red, mi_uid(), &mi_exe(), true);
+        let (deseados, vivos) =
+            barrer_proc_con(&red, |_| None).expect("/proc se tenía que poder leer");
+        assert!(
+            vivos.contains(&std::process::id()),
+            "el pid con exe ilegible sigue vivo: existe /proc/PID"
+        );
+        assert!(deseados.is_empty(), "sin identidad no hay nada que cortar");
     }
 
     /// Y con el conjunto vacío, nadie aparece —ni el proceso propio—.
@@ -738,7 +780,7 @@ mod tests {
                 // Retenida hasta que la prueba la libere.
                 liberar_rx.recv().unwrap();
                 orden1.lock().unwrap().push("foto1_fin");
-                Some((HashMap::new(), HashMap::new()))
+                Some((HashMap::new(), HashSet::new()))
             });
         });
 
@@ -756,7 +798,7 @@ mod tests {
         let hilo2 = std::thread::spawn(move || {
             resincronizar_con(&ctx2, |_| {
                 orden2.lock().unwrap().push("foto2");
-                Some((HashMap::new(), HashMap::new()))
+                Some((HashMap::new(), HashSet::new()))
             });
         });
 

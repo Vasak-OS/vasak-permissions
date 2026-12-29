@@ -751,11 +751,17 @@ impl<M: MotorBpf> Enforcer<M> {
     /// barrido inicial de `/proc` al arrancar (nada marcado aún → marca todos) y
     /// la resincronización cuando el usuario cambia el switch de una app.
     ///
-    /// `vivos` (`pid → (uid, exe)`, de la misma foto de `/proc`) dice qué pids
-    /// siguen vivos y con qué identidad. Sirve para tratar a un sobrante que sigue
-    /// vivo y con la misma identidad —sólo perdió el corte total— distinto de uno
-    /// muerto o reciclado: al primero se le conserva el bloqueo de dominio, al
-    /// segundo se lo limpia entero (#150). Ver el loop de sobrantes.
+    /// `vivos` (los pids con entrada `/proc/PID`, de la misma foto) dice qué pids
+    /// siguen vivos. Sirve para tratar a un sobrante que sigue vivo —sólo perdió el
+    /// corte total, su regla de dominio sigue vigente— distinto de uno muerto: al
+    /// primero se le conserva el bloqueo de dominio, al segundo se lo limpia entero
+    /// (#150). Se mira sólo la **liveness**, no la identidad (uid/ejecutable): un
+    /// proceso vivo cuyo ejecutable se volvió ilegible (líder multihilo zombie) o
+    /// cambió de ruta (renombrado/borrado) no debe perder su dominio por eso —sería
+    /// un fail-open—. El costo asumido es que un pid muerto y reciclado por otro
+    /// proceso antes de que el barrido lo reapee queda sobre-restringido
+    /// (fail-closed) hasta su evento exec, que re-reconcilia su dominio. Ver el loop
+    /// de sobrantes.
     ///
     /// El barrido considera sobrantes no sólo a los pids con corte total
     /// (`marcados`) sino también a los enrolados por dominio (`dominio`): así un
@@ -768,7 +774,7 @@ impl<M: MotorBpf> Enforcer<M> {
     pub fn reconciliar(
         &mut self,
         deseados: &HashMap<u32, u32>,
-        vivos: &HashMap<u32, (u32, String)>,
+        vivos: &HashSet<u32>,
     ) -> Vec<String> {
         let mut errores = Vec::new();
         for (&pid, &uid) in deseados {
@@ -804,22 +810,21 @@ impl<M: MotorBpf> Enforcer<M> {
             .filter(|pid| !deseados.contains_key(pid))
             .collect();
         for pid in sobrantes {
-            // Un candidato con enrolado de dominio que sigue VIVO y con la MISMA
-            // identidad (uid y ejecutable) sólo perdió el corte total M0 (o nunca
-            // lo tuvo): su regla de dominio sigue vigente, así que se le baja
-            // únicamente el kill-switch y se le conserva el bloqueo M2 (#150) —si
-            // no estaba marcado, `desmarcar_kill_switch` no hace nada—. Si salió, o
-            // si el pid fue reciclado por otra identidad, se limpia entero —las dos
-            // capas—, como en la salida del proceso: un reciclado heredaría si no
-            // un corte de dominio ajeno. Un candidato sin enrolado de dominio (sólo
-            // marcado) no tiene M2 que conservar, así que `limpiar` y
-            // `desmarcar_kill_switch` hacen lo mismo y se usa `limpiar`.
-            let conservar_m2 = match (self.dominio.get(&pid), vivos.get(&pid)) {
-                (Some(dom), Some((uid_vivo, exe_vivo))) => {
-                    dom.uid == *uid_vivo && dom.binary == *exe_vivo
-                }
-                _ => false,
-            };
+            // Un candidato con enrolado de dominio que sigue VIVO (tiene entrada
+            // `/proc/PID`) sólo perdió el corte total M0, o nunca lo tuvo: su regla
+            // de dominio sigue vigente, así que se le baja únicamente el kill-switch
+            // y se le conserva el bloqueo M2 (#150) —si no estaba marcado,
+            // `desmarcar_kill_switch` no hace nada—. Si salió (no hay `/proc/PID`),
+            // se limpia entero —las dos capas—, como en la salida del proceso. Se
+            // mira sólo la liveness, NO la identidad (uid/ejecutable): un proceso
+            // vivo cuyo ejecutable se volvió ilegible (líder multihilo zombie) o
+            // cambió de ruta (renombrado/borrado) perdería su dominio estando vivo
+            // si se comparara el ejecutable (fail-open). El costo es que un pid
+            // reciclado mientras tanto conserva un dominio ajeno (fail-closed) hasta
+            // su exec. Un candidato sin enrolado de dominio (sólo marcado) no tiene
+            // M2 que conservar, así que `limpiar` y `desmarcar_kill_switch` hacen lo
+            // mismo y se usa `limpiar`.
+            let conservar_m2 = self.dominio.contains_key(&pid) && vivos.contains(&pid);
             let resultado = if conservar_m2 {
                 self.desmarcar_kill_switch(pid)
             } else {
@@ -1508,14 +1513,14 @@ mod tests {
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 1000u32);
         deseados.insert(43u32, 1000u32);
-        assert!(e.reconciliar(&deseados, &HashMap::new()).is_empty());
+        assert!(e.reconciliar(&deseados, &HashSet::new()).is_empty());
         assert_eq!(e.marcados(), 2);
 
         // Ahora se quita el switch de uno y aparece otro: 42 se limpia, 44 entra.
         let mut deseados2 = HashMap::new();
         deseados2.insert(43u32, 1000u32);
         deseados2.insert(44u32, 1001u32);
-        assert!(e.reconciliar(&deseados2, &HashMap::new()).is_empty());
+        assert!(e.reconciliar(&deseados2, &HashSet::new()).is_empty());
         assert_eq!(e.marcados(), 2);
         assert_eq!(
             e.firewall.motor.quitados,
@@ -1536,7 +1541,7 @@ mod tests {
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 1000u32);
         deseados.insert(43u32, 1000u32);
-        let errores = e.reconciliar(&deseados, &HashMap::new());
+        let errores = e.reconciliar(&deseados, &HashSet::new());
         // El primer insert falla (MotorFalso falla una vez), el segundo entra.
         assert_eq!(errores.len(), 1);
         assert_eq!(e.marcados(), 1);
@@ -1585,16 +1590,16 @@ mod tests {
         let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 1000u32);
-        assert!(e.reconciliar(&deseados, &HashMap::new()).is_empty());
+        assert!(e.reconciliar(&deseados, &HashSet::new()).is_empty());
         assert_eq!(e.marcados(), 1);
 
         // El pid deja de ser deseado: es un sobrante y hay que limpiarlo.
         let ninguno = HashMap::new();
-        let errores = e.reconciliar(&ninguno, &HashMap::new());
+        let errores = e.reconciliar(&ninguno, &HashSet::new());
         assert!(!errores.is_empty(), "la primera limpieza falla de verdad");
         assert_eq!(e.marcados(), 1, "queda marcado para el próximo barrido");
 
-        let errores = e.reconciliar(&ninguno, &HashMap::new());
+        let errores = e.reconciliar(&ninguno, &HashSet::new());
         assert!(errores.is_empty(), "el reintento tiene éxito: {errores:?}");
         assert_eq!(e.marcados(), 0);
         assert_eq!(e.firewall.motor.quitados, vec![clave(1000, 42)]);
@@ -1614,14 +1619,14 @@ mod tests {
         let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
         e.bloquear(1000, 42).expect("marcar con el uid viejo");
         // El pid sobra y su limpieza falla de verdad: queda marcado con el uid viejo.
-        let errores = e.reconciliar(&HashMap::new(), &HashMap::new());
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
         assert!(!errores.is_empty());
         assert_eq!(e.marcados(), 1);
 
         // El pid vuelve reciclado bajo otro uid y se pide cortarlo.
         let mut deseados = HashMap::new();
         deseados.insert(42u32, 2000u32);
-        let errores = e.reconciliar(&deseados, &HashMap::new());
+        let errores = e.reconciliar(&deseados, &HashSet::new());
         assert!(errores.is_empty(), "{errores:?}");
         assert!(
             e.firewall
@@ -1865,18 +1870,18 @@ mod tests {
         (e, a)
     }
 
-    fn vivos_de(pid: u32, uid: u32, exe: &str) -> HashMap<u32, (u32, String)> {
-        HashMap::from([(pid, (uid, exe.to_string()))])
+    fn vivos_de(pid: u32) -> HashSet<u32> {
+        HashSet::from([pid])
     }
 
     /// #150: un pid VIVO con la misma identidad que pierde el corte total (el
     /// usuario apaga el switch de red) baja M0 pero conserva su bloqueo de dominio:
     /// su regla de dominio no cambió.
     #[test]
-    fn reconciliar_conserva_el_dominio_de_un_sobrante_vivo_de_la_misma_identidad() {
+    fn reconciliar_conserva_el_dominio_de_un_sobrante_vivo() {
         let (mut e, a) = enforcer_con_m0_y_dominio();
 
-        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/app"));
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42));
 
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.marcados(), 0, "el corte total tiene que bajar");
@@ -1896,39 +1901,12 @@ mod tests {
     fn reconciliar_limpia_las_dos_capas_de_un_sobrante_muerto() {
         let (mut e, a) = enforcer_con_m0_y_dominio();
 
-        let errores = e.reconciliar(&HashMap::new(), &HashMap::new());
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
 
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.marcados(), 0);
         assert_eq!(e.dominio_marcados(), 0, "el muerto no deja dominio");
         assert_eq!(e.motor().quitados, vec![clave(1000, 42)]);
-        assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
-    }
-
-    /// Un pid reciclado por OTRO uid no hereda el corte de dominio del anterior:
-    /// se limpian las dos capas.
-    #[test]
-    fn reconciliar_limpia_las_dos_capas_si_el_pid_fue_reciclado_por_otro_uid() {
-        let (mut e, a) = enforcer_con_m0_y_dominio();
-
-        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 2000, "/app"));
-
-        assert!(errores.is_empty(), "{errores:?}");
-        assert_eq!(e.marcados(), 0);
-        assert_eq!(e.dominio_marcados(), 0, "el reciclado no hereda el dominio");
-        assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
-    }
-
-    /// Ídem si el pid fue reciclado por OTRO ejecutable del mismo uid.
-    #[test]
-    fn reconciliar_limpia_las_dos_capas_si_el_pid_fue_reciclado_por_otro_ejecutable() {
-        let (mut e, a) = enforcer_con_m0_y_dominio();
-
-        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/otro"));
-
-        assert!(errores.is_empty(), "{errores:?}");
-        assert_eq!(e.marcados(), 0);
-        assert_eq!(e.dominio_marcados(), 0, "el reciclado no hereda el dominio");
         assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
     }
 
@@ -1942,7 +1920,7 @@ mod tests {
         e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
         assert_eq!((e.marcados(), e.dominio_marcados()), (0, 1));
 
-        let errores = e.reconciliar(&HashMap::new(), &HashMap::new());
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
 
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.dominio_marcados(), 0, "el muerto no deja enrolado");
@@ -1961,12 +1939,12 @@ mod tests {
     /// Cara complementaria: un pid de dominio solo que sigue VIVO con la misma
     /// identidad conserva su M2 (IPs y forzado) al reconciliar.
     #[test]
-    fn reconciliar_conserva_el_dominio_de_un_pid_de_dominio_solo_vivo_y_con_la_misma_identidad() {
+    fn reconciliar_conserva_el_dominio_de_un_pid_de_dominio_solo_vivo() {
         let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
         let a = ip16(192, 0, 2, 1);
         e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
 
-        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/app"));
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42));
 
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.dominio_marcados(), 1, "sigue enrolado por dominio");
@@ -1983,19 +1961,83 @@ mod tests {
         );
     }
 
-    /// Un pid de dominio solo cuyo pid fue reciclado por otra identidad se limpia
-    /// entero: no hereda el corte de dominio ajeno.
+    /// El barrido sólo mira la liveness (existencia de `/proc/PID`), no la identidad:
+    /// un pid de dominio que figura entre los vivos conserva su M2 aunque el pid haya
+    /// sido reciclado por otro uid o ejecutable. Es el costo fail-closed aprobado: la
+    /// limpieza del reciclado ocurre por su evento exec, no por el barrido.
     #[test]
-    fn reconciliar_limpia_el_dominio_de_un_pid_de_dominio_solo_reciclado() {
+    fn reconciliar_conserva_el_dominio_de_un_pid_vivo_aunque_este_reciclado_la_limpieza_va_por_exec(
+    ) {
+        let (mut e, a) = enforcer_con_m0_y_dominio();
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0, "el corte total baja");
+        assert_eq!(e.dominio_marcados(), 1, "el vivo conserva el dominio");
+        assert_eq!(e.ips_dominio(42), Some(vec![a]));
+        assert!(e.motor().quitados_ip.is_empty());
+    }
+
+    /// Líder multihilo zombie: `/proc/PID` existe (está en `vivos`) pero su
+    /// ejecutable es ilegible, así que no hay identidad que comparar. Sigue vivo
+    /// y conserva su M2 (IPs, forzado del resolvedor y enrolado).
+    #[test]
+    fn reconciliar_conserva_el_dominio_de_un_lider_multihilo_zombie_sin_ejecutable_legible() {
         let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
         let a = ip16(192, 0, 2, 1);
         e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
 
-        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/otro"));
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.dominio_marcados(), 1, "sigue enrolado por dominio");
+        assert_eq!(e.ips_dominio(42), Some(vec![a]));
+        assert!(
+            e.motor().quitados_ip.is_empty(),
+            "{:?}",
+            e.motor().quitados_ip
+        );
+        assert!(
+            e.motor().desforzados.is_empty(),
+            "{:?}",
+            e.motor().desforzados
+        );
+    }
+
+    /// Ejecutable renombrado o borrado de un proceso vivo: `/proc/PID/exe` cambia de
+    /// ruta pero el pid sigue en `vivos`, y el barrido no compara el ejecutable. Conserva
+    /// su M2 (mismo criterio de liveness que el líder zombie).
+    #[test]
+    fn reconciliar_conserva_el_dominio_si_el_ejecutable_fue_renombrado_o_borrado_y_sigue_vivo() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        // Enrolado como `/app`; en `/proc` ahora figuraría como `/app (deleted)`.
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42));
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.dominio_marcados(), 1);
+        assert_eq!(e.ips_dominio(42), Some(vec![a]));
+        assert!(e.motor().quitados_ip.is_empty());
+        assert!(e.motor().desforzados.is_empty());
+    }
+
+    /// No-regresión: un pid de dominio solo que NO figura entre los vivos (no hay
+    /// `/proc/PID`) se limpia entero aunque haya otros pids vivos.
+    #[test]
+    fn reconciliar_limpia_el_dominio_de_un_pid_de_dominio_solo_ausente_de_los_vivos() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        let a = ip16(192, 0, 2, 1);
+        e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
+
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(77));
 
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.dominio_marcados(), 0);
         assert_eq!(e.motor().quitados_ip, vec![(clave(1000, 42), a)]);
+        assert_eq!(e.motor().desforzados, vec![clave(1000, 42)]);
     }
 
     /// Un sobrante vivo SIN enrolado de dominio sólo tiene M0: se baja igual, sin
@@ -2005,7 +2047,7 @@ mod tests {
         let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
         e.bloquear(1000, 42).expect("M0");
 
-        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42, 1000, "/app"));
+        let errores = e.reconciliar(&HashMap::new(), &vivos_de(42));
 
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.marcados(), 0);
@@ -2026,7 +2068,7 @@ mod tests {
         let a = ip16(192, 0, 2, 1);
         e.bloquear(1000, 42).expect("M0");
         e.reconciliar_dominio_pid(1000, 42, "/app", set(&[a]), true);
-        let vivos = vivos_de(42, 1000, "/app");
+        let vivos = vivos_de(42);
 
         let errores = e.reconciliar(&HashMap::new(), &vivos);
         assert!(!errores.is_empty(), "el fallo real tiene que subir");
