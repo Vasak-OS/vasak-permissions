@@ -94,6 +94,13 @@ struct PermissionService {
     /// `SetPermission(network)` lo actualiza para que los `exec` futuros vean el
     /// cambio sin releer el disco.
     red: firewall::enrolar::RedCortada,
+    /// Serializa los barridos de pids vivos. Es el mismo candado que llevan el
+    /// contexto del conector y el del barrido inicial: se crea una vez y se clona
+    /// en todos, para que un barrido en vivo (`resincronizar_red_viva`) y el
+    /// barrido del arranque —que puede seguir corriendo cuando el bus ya atiende—
+    /// no saquen su foto de `/proc` en un orden y la apliquen en el opuesto
+    /// (#142). `contexto_cortafuegos` lo clona en cada contexto que arma.
+    barrido: firewall::enrolar::BarridoCompartido,
     /// El mapa de conexiones en vivo (M1 del #93), compartido con el lector del
     /// ring buffer. Observacional y **sólo en memoria**: `ListConnections` sirve
     /// la foto filtrada por uid y nada se persiste. Queda vacío si el cortafuegos
@@ -1031,10 +1038,18 @@ impl PermissionService {
     /// Se separa a propósito de la actualización del conjunto (`enrolar::fijar`):
     /// esa actualización se hace dentro de la sección crítica que persiste la
     /// decisión —y queda serializada con ella (#142)—, mientras este barrido, que
-    /// sólo **lee** el conjunto, corre fuera del `write_lock`. Como relee el
-    /// conjunto vivo (no un valor capturado), dos barridos en cualquier orden
-    /// convergen al último estado fijado, así que correr fuera del lock no
-    /// reintroduce la carrera.
+    /// sólo **lee** el conjunto, corre fuera del `write_lock`.
+    ///
+    /// Pero leer el conjunto vivo no alcanza para que correr fuera del lock sea
+    /// seguro: la foto de `/proc` se saca antes de tomar el candado del enforcer
+    /// (para no tenerlo durante todo el escaneo), así que ese candado serializa la
+    /// aplicación pero no la foto. Dos barridos podrían sacar la foto en un orden
+    /// y aplicarla en el opuesto, y el último en aplicar —con una foto vieja—
+    /// dejaría el estado equivocado. Por eso `enrolar::resincronizar` toma el
+    /// candado de barrido del contexto (`Contexto::barrido`) alrededor de la foto
+    /// **y** de la aplicación: serializa las dos sin tomar el candado del enforcer
+    /// durante el escaneo, y así el último barrido en entrar es el que deja el
+    /// estado, que siempre refleja el último `fijar`.
     ///
     /// El barrido de `/proc` corre en `spawn_blocking`: lee cientos de entradas y
     /// no debe bloquear el runtime. Si el cortafuegos no se cargó, `resincronizar`
@@ -1054,6 +1069,7 @@ impl PermissionService {
         firewall::enrolar::Contexto {
             enforcer: Arc::clone(&self.enforcer),
             red: Arc::clone(&self.red),
+            barrido: Arc::clone(&self.barrido),
             dominios: Arc::clone(&self.dominios),
             dns: Arc::clone(&self.dns),
         }
@@ -2213,6 +2229,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(std::sync::Mutex::new(enforcer_inicial));
     let red: firewall::enrolar::RedCortada =
         Arc::new(std::sync::Mutex::new(store.red_cortada_inicial()));
+    // El candado que serializa los barridos de pids vivos, compartido por el
+    // servicio (barridos en vivo) y el contexto del conector (barrido inicial):
+    // los dos pueden correr a la vez una vez que el bus atiende, así que ordenar
+    // foto+aplicación entre ellos necesita el mismo candado (#142).
+    let barrido: firewall::enrolar::BarridoCompartido = Arc::new(std::sync::Mutex::new(()));
     // La política de bloqueo por dominio (M2), proyectada de la política guardada,
     // y el snoop de DNS que la hace cumplir: el modelo `(uid, IP) → dominio` que el
     // hilo del snoop puebla y del que salen las IPs a cortar. Se crean acá —no
@@ -2243,6 +2264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pendientes: Arc::clone(&pendientes),
         enforcer: Arc::clone(&enforcer),
         red: Arc::clone(&red),
+        barrido: Arc::clone(&barrido),
         modelo: Arc::clone(&modelo),
         dominios: Arc::clone(&dominios),
         dns: Arc::clone(&dns),
@@ -2274,6 +2296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let contexto = firewall::enrolar::Contexto {
         enforcer: Arc::clone(&enforcer),
         red: Arc::clone(&red),
+        barrido: Arc::clone(&barrido),
         dominios: Arc::clone(&dominios),
         dns: Arc::clone(&dns),
     };
@@ -2330,6 +2353,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let contexto_snoop = firewall::enrolar::Contexto {
             enforcer: Arc::clone(&enforcer),
             red: Arc::clone(&red),
+            barrido: Arc::clone(&barrido),
             dominios: Arc::clone(&dominios),
             dns: Arc::clone(&dns),
         };
@@ -2582,6 +2606,7 @@ mod tests_interfaz {
             pendientes: Default::default(),
             enforcer: Arc::new(std::sync::Mutex::new(None)),
             red: Arc::new(std::sync::Mutex::new(Default::default())),
+            barrido: Arc::new(std::sync::Mutex::new(())),
             modelo: firewall::conexiones::modelo_nuevo(),
             dominios: firewall::dominio::dominios_bloqueados_nuevo(Default::default()),
             dns: firewall::dns::modelo_dns_nuevo(),
@@ -3031,6 +3056,7 @@ mod tests_reask {
             pendientes: Default::default(),
             enforcer: Arc::new(std::sync::Mutex::new(None)),
             red: Arc::new(std::sync::Mutex::new(Default::default())),
+            barrido: Arc::new(std::sync::Mutex::new(())),
             modelo: firewall::conexiones::modelo_nuevo(),
             dominios: firewall::dominio::dominios_bloqueados_nuevo(Default::default()),
             dns: firewall::dns::modelo_dns_nuevo(),
@@ -5654,6 +5680,104 @@ mod tests_reask {
             cuerpo[fijar..barrido].contains("};"),
             "`fijar` tiene que quedar dentro del bloque del write_lock"
         );
+    }
+
+    /// #142, por comportamiento: mientras el `fijar` de una decisión no se haya
+    /// aplicado al conjunto vivo, NINGUNA otra decisión puede persistirse, porque
+    /// `fijar` corre dentro de la misma sección crítica que el `save`. La prueba
+    /// retiene el candado de `red` (el que toma `fijar`) para dejar a la primera
+    /// llamada clavada justo en `fijar`, lanza la opuesta y mira el disco: con
+    /// `fijar` dentro del lock la segunda no llega a guardar; con `fijar` fuera
+    /// del lock guarda enseguida y disco y conjunto quedan en órdenes opuestos.
+    /// Al soltar, las dos convergen: lo que dice el disco es lo que dice `red`.
+    // Retener el candado de `red` a través de los `.await` es intencional: es el
+    // mecanismo de la prueba (clava a `fijar`), no un descuido. En un runtime
+    // multi_thread no hay deadlock porque las tareas corren en otros hilos.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guardar_red_concurrentes_dejan_disco_y_conjunto_de_acuerdo() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(servicio_con_almacen(&dir));
+        let binary = "/home/x/a.AppImage";
+        let en_disco = |service: &PermissionService| {
+            service
+                .store
+                .load(1000)
+                .unwrap()
+                .decision(binary, "network")
+        };
+        // Espera (acotada) a que el disco diga `esperada`; devuelve si lo dijo.
+        async fn disco_dice(
+            service: &PermissionService,
+            binary: &str,
+            esperada: Decision,
+            hasta: std::time::Duration,
+        ) -> bool {
+            let limite = std::time::Instant::now() + hasta;
+            while std::time::Instant::now() < limite {
+                let ahora = service
+                    .store
+                    .load(1000)
+                    .unwrap()
+                    .decision(binary, "network");
+                if ahora == esperada {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        }
+
+        // `fijar` queda bloqueada en el candado del conjunto que retiene la prueba.
+        let retenido = service.red.lock().unwrap();
+
+        // A: descortar. Guarda `Allowed` y queda clavada en `fijar`.
+        let a = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.guardar_red(1000, binary.into(), true).await })
+        };
+        assert!(
+            disco_dice(
+                &service,
+                binary,
+                Decision::Allowed,
+                std::time::Duration::from_secs(30)
+            )
+            .await,
+            "la primera decisión tenía que llegar al disco"
+        );
+
+        // B: cortar. Su `save` tiene que esperar al lock de A, que sigue dentro.
+        let b = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.guardar_red(1000, binary.into(), false).await })
+        };
+        let se_colo = disco_dice(
+            &service,
+            binary,
+            Decision::Denied,
+            std::time::Duration::from_millis(1500),
+        )
+        .await;
+        assert!(
+            !se_colo,
+            "la decisión opuesta se persistió mientras el `fijar` de la anterior seguía pendiente: \
+             disco y conjunto pueden terminar en desacuerdo"
+        );
+
+        drop(retenido);
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+
+        let cortado = firewall::enrolar::esta_cortado(&service.red, 1000, binary);
+        assert_eq!(
+            en_disco(&service) == Decision::Denied,
+            cortado,
+            "la decisión persistida y el conjunto vivo tienen que coincidir"
+        );
+        // B corrió después de A: la última decisión es cortar.
+        assert_eq!(en_disco(&service), Decision::Denied);
+        assert!(cortado);
     }
 
     /// #142: `sincronizar_red` ya no existe y el barrido de pids vivos no vuelve

@@ -298,6 +298,7 @@ mod tests {
         Contexto {
             enforcer: Arc::new(Mutex::new(Some(enforcer_falso()))),
             red: RedCortada::new(Mutex::new(HashMap::new())),
+            barrido: Arc::new(Mutex::new(())),
             dominios,
             dns,
         }
@@ -581,6 +582,7 @@ mod tests {
         let ctx: Contexto<MotorFalso> = Contexto {
             enforcer: Arc::new(Mutex::new(None)),
             red: RedCortada::new(Mutex::new(HashMap::new())),
+            barrido: Arc::new(Mutex::new(())),
             dominios: dom,
             dns,
         };

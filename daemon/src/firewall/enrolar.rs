@@ -87,6 +87,11 @@ pub type EnforcerCompartido = Arc<Mutex<Option<Enforcer>>>;
 /// camino caliente. Lo arma el arranque y lo mantiene `SetPermission(network)`.
 pub type RedCortada = Arc<Mutex<HashMap<u32, HashSet<String>>>>;
 
+/// El candado que serializa el barrido de pids vivos ([`resincronizar`]): foto de
+/// `/proc` y su aplicación al enforcer bajo el mismo candado. No guarda nada, sólo
+/// ordena los barridos; por eso envuelve `()`.
+pub type BarridoCompartido = Arc<Mutex<()>>;
+
 /// El cortafuegos y el conjunto de red cortada, juntos para pasarlos de una vez
 /// al conector y al servicio. Los dos son `Arc`, así que clonarlo comparte.
 ///
@@ -96,6 +101,15 @@ pub type RedCortada = Arc<Mutex<HashMap<u32, HashSet<String>>>>;
 pub struct Contexto<M: MotorBpf = MotorAya> {
     pub enforcer: Arc<Mutex<Option<Enforcer<M>>>>,
     pub red: RedCortada,
+    /// Serializa el barrido de pids vivos ([`resincronizar`]): foto de `/proc`
+    /// **más** su aplicación al enforcer bajo un mismo candado, para que dos
+    /// barridos no saquen la foto en un orden y la apliquen en el opuesto. Es un
+    /// candado aparte del enforcer a propósito: el del enforcer se toma sólo para
+    /// aplicar, no durante todo el escaneo de `/proc`. Compartido (es un `Arc`),
+    /// así que todos los clones del contexto —y por lo tanto todos los barridos—
+    /// contienden el mismo. Ver [`resincronizar`] para la carrera que cierra
+    /// (#142).
+    pub barrido: BarridoCompartido,
     /// La política de bloqueo por dominio (M2): `uid → binary → {dominios}`. La
     /// consulta `atender_evento` en cada exec/fork para enrolar los pids de un
     /// binario con regla de dominio.
@@ -112,6 +126,7 @@ impl<M: MotorBpf> Clone for Contexto<M> {
         Self {
             enforcer: Arc::clone(&self.enforcer),
             red: Arc::clone(&self.red),
+            barrido: Arc::clone(&self.barrido),
             dominios: Arc::clone(&self.dominios),
             dns: Arc::clone(&self.dns),
         }
@@ -222,8 +237,34 @@ pub fn barrer_proc(red: &RedCortada) -> HashMap<u32, u32> {
 /// Al arrancar (nada marcado → marca los vivos cortados) y al cambiar el switch
 /// (marca lo que entró, limpia lo que salió). Pensada para correr fuera del
 /// runtime async (en `spawn_blocking` o en el arranque).
+///
+/// Serializa foto y aplicación con `ctx.barrido`. La foto de `/proc` se saca
+/// antes de tomar el candado del enforcer —a propósito, para no tenerlo durante
+/// todo el escaneo—, así que ese candado ordena la **aplicación** pero no la
+/// foto: sin más, dos barridos podrían sacar la foto en un orden y aplicarla en
+/// el opuesto, y la foto vieja aplicada al final dejaría un pid descortado pese a
+/// la última decisión (#142). Por eso foto **y** aplicación van bajo `barrido`:
+/// el último barrido en tomarlo es el que deja el estado, y como su foto es la
+/// más nueva, refleja el último `fijar`. `barrido` es un candado aparte del
+/// enforcer para no sostener el del enforcer durante el escaneo.
 pub fn resincronizar<M: MotorBpf>(ctx: &Contexto<M>) {
-    let deseados = barrer_proc(&ctx.red);
+    resincronizar_con(ctx, barrer_proc);
+}
+
+/// El cuerpo de [`resincronizar`] con la foto inyectable, para que las pruebas
+/// puedan forzar un orden de foto/aplicación sin depender de `/proc`. El candado
+/// de barrido se toma alrededor de la foto y de la aplicación, que es lo que
+/// cierra la carrera; una prueba que quite esa serialización (el `lock`) tiene
+/// que ver divergir dos barridos con fotos opuestas.
+fn resincronizar_con<M, F>(ctx: &Contexto<M>, foto: F)
+where
+    M: MotorBpf,
+    F: FnOnce(&RedCortada) -> HashMap<u32, u32>,
+{
+    let Ok(_barrido) = ctx.barrido.lock() else {
+        return;
+    };
+    let deseados = foto(&ctx.red);
     let Ok(mut guard) = ctx.enforcer.lock() else {
         return;
     };
@@ -301,6 +342,7 @@ mod tests {
         Contexto {
             enforcer: Arc::new(Mutex::new(Some(crate::firewall::enforcer_falso()))),
             red,
+            barrido: Arc::new(Mutex::new(())),
             dominios: super::super::dominio::dominios_bloqueados_nuevo(HashMap::new()),
             dns: super::super::dns::modelo_dns_nuevo(),
         }
@@ -390,6 +432,7 @@ mod tests {
         let ctx: Contexto = Contexto {
             enforcer: Arc::new(Mutex::new(None)),
             red,
+            barrido: Arc::new(Mutex::new(())),
             dominios: super::super::dominio::dominios_bloqueados_nuevo(HashMap::new()),
             dns: super::super::dns::modelo_dns_nuevo(),
         };
@@ -485,6 +528,7 @@ mod tests {
         let ctx = Contexto {
             enforcer: Arc::new(Mutex::new(Some(enf))),
             red,
+            barrido: Arc::new(Mutex::new(())),
             dominios: super::super::dominio::dominios_bloqueados_nuevo(HashMap::new()),
             dns: super::super::dns::modelo_dns_nuevo(),
         };
@@ -508,5 +552,67 @@ mod tests {
         assert_eq!(enf.marcados(), 0);
         let clave = (u64::from(mi_uid()) << 32) | u64::from(std::process::id());
         assert!(enf.motor().quitados.contains(&clave));
+    }
+
+    /// #142: dos barridos sobre el mismo contexto no se pisan: mientras uno tiene
+    /// tomada la foto, el otro no puede ni empezar la suya, porque el candado de
+    /// barrido envuelve foto y aplicación. Determinista: la foto del primer
+    /// barrido se bloquea en un canal que libera la prueba, y mientras tanto el
+    /// candado tiene que estar tomado y la foto del segundo sin correr.
+    #[test]
+    fn dos_barridos_concurrentes_no_intercalan_foto_y_aplicacion() {
+        use std::sync::mpsc;
+
+        let ctx = ctx_con_falso(red_vacia());
+        let orden: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let (entro_tx, entro_rx) = mpsc::channel::<()>();
+        let (liberar_tx, liberar_rx) = mpsc::channel::<()>();
+
+        let ctx1 = ctx.clone();
+        let orden1 = Arc::clone(&orden);
+        let hilo1 = std::thread::spawn(move || {
+            resincronizar_con(&ctx1, |_| {
+                orden1.lock().unwrap().push("foto1_inicio");
+                entro_tx.send(()).unwrap();
+                // Retenida hasta que la prueba la libere.
+                liberar_rx.recv().unwrap();
+                orden1.lock().unwrap().push("foto1_fin");
+                HashMap::new()
+            });
+        });
+
+        // El barrido 1 está dentro de su foto: tiene el candado.
+        entro_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("el barrido 1 tenía que llegar a su foto");
+        assert!(
+            ctx.barrido.try_lock().is_err(),
+            "mientras la foto 1 está en curso, el candado de barrido tiene que estar tomado"
+        );
+
+        let ctx2 = ctx.clone();
+        let orden2 = Arc::clone(&orden);
+        let hilo2 = std::thread::spawn(move || {
+            resincronizar_con(&ctx2, |_| {
+                orden2.lock().unwrap().push("foto2");
+                HashMap::new()
+            });
+        });
+
+        // El barrido 1 sigue reteniendo el candado: el 2 no pudo entrar.
+        assert!(
+            !orden.lock().unwrap().contains(&"foto2"),
+            "el barrido 2 sacó su foto mientras el 1 tenía la suya a medias"
+        );
+
+        liberar_tx.send(()).unwrap();
+        hilo1.join().unwrap();
+        hilo2.join().unwrap();
+
+        assert_eq!(
+            *orden.lock().unwrap(),
+            vec!["foto1_inicio", "foto1_fin", "foto2"],
+            "las fotos tienen que correr una detrás de la otra"
+        );
     }
 }
