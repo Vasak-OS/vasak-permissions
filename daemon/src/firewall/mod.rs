@@ -494,17 +494,25 @@ impl<M: MotorBpf> Enforcer<M> {
     /// proceso de otro usuario—, la clave BPF del uid viejo queda huérfana: este
     /// `marcados[pid]` la pisa y nadie más la reclamaría. Se anota en
     /// [`Self::limpiezas_pendientes`] para que [`Self::reconciliar`] reintente su
-    /// borrado (#148). Y si lo que se re-bloquea es esa misma identidad `(uid, pid)`
-    /// que estaba pendiente de limpiar, deja de estarlo: ahora está cortada a
-    /// propósito.
+    /// borrado (#148).
+    ///
+    /// Esta identidad `(uid, pid)` pasa a ser un corte **deseado**, así que si
+    /// estaba anotada como limpieza pendiente deja de estarlo **ya mismo, antes del
+    /// `block`** —aun si la escritura del mapa falla—. Si se sacara sólo tras el
+    /// éxito, un `block` fallido la dejaría en pendientes y el reintento acotado
+    /// ([`Self::reintentar_limpiezas_pendientes`]) borraría después `clave(uid, pid)`,
+    /// que ahora es la deseada: fail-open hasta el próximo evento (hallazgo de
+    /// CodeRabbit en #155). Si esa clave ya estaba de una huérfana previa, el corte
+    /// deseado se sostiene aun con el `block` fallido; el reconcile dirigido por
+    /// evento reintenta el `block` y deja `marcados` al día.
     pub fn bloquear(&mut self, uid: u32, pid: u32) -> Result<(), String> {
+        self.limpiezas_pendientes.remove(&(uid, pid));
         self.firewall.block(uid, pid)?;
         if let Some(uid_viejo) = self.marcados.insert(pid, uid) {
             if uid_viejo != uid {
                 self.limpiezas_pendientes.insert((uid_viejo, pid));
             }
         }
-        self.limpiezas_pendientes.remove(&(uid, pid));
         Ok(())
     }
 
@@ -904,21 +912,14 @@ impl<M: MotorBpf> Enforcer<M> {
             if self.marcados.get(&pid) == Some(&uid) {
                 continue;
             }
-            // La misma identidad es deseada. Sólo se llega acá si el `bloquear` del
-            // loop de deseados FALLÓ (si hubiera tenido éxito, `marcados[pid]` sería
-            // `uid` y ya habría cortado por el `continue` de arriba, y además
-            // `bloquear` la habría sacado de pendientes). Con el `bloquear` fallido,
-            // la clave vieja `(uid, pid)` sigue presente y ahora es la deseada: NO la
-            // borramos —sería un fail-open— y NO la sacamos de pendientes —sigue sin
-            // dueño confirmado—; se reintenta en el próximo barrido. Dejar `continue`
-            // acá es clave: caer al `unblock` de abajo borraría una clave deseada.
-            if deseados.get(&pid) == Some(&uid) {
-                continue;
-            }
-            // Huérfana de verdad: su pid está libre o re-bloqueado bajo otro uid.
-            // Reintentamos borrar su clave BPF por identidad completa. Al tener
-            // éxito (ENOENT incluido) se saca; si falla, se deja para el próximo
-            // barrido (fail-closed).
+            // Una identidad DESEADA nunca llega acá: `bloquear` la saca de pendientes
+            // apenas se intenta cortarla —éxito o fallo del mapa— (ver `bloquear`), y
+            // el loop de deseados de arriba la drena también cuando ya estaba marcada.
+            // Así, si sigue en pendientes y `marcados` no la reclama, es una huérfana
+            // de verdad: su pid está libre o re-bloqueado bajo otro uid. Reintentamos
+            // borrar su clave BPF por identidad completa. Al tener éxito (ENOENT
+            // incluido) se saca; si falla, se deja para el próximo barrido
+            // (fail-closed).
             match self.firewall.unblock(uid, pid) {
                 Ok(()) => {
                     self.limpiezas_pendientes.remove(&(uid, pid));
@@ -1935,32 +1936,32 @@ mod tests {
         assert!(e.firewall.motor.quitados.is_empty());
     }
 
-    /// #148: si el re-bloqueo de la identidad deseada falla, la clave vieja sigue
-    /// presente y es justo la deseada: `reconciliar` no la borra ni pierde su
-    /// registro de pendiente (sería el único rastro de limpieza).
+    /// #148: una identidad que vuelve a ser deseada deja de estar pendiente ANTES
+    /// del `block`. Si el `block` falla, la clave sigue presente pero ya es la
+    /// deseada: el reintento acotado no puede borrarla (sería un fail-open hasta el
+    /// próximo evento).
     #[test]
-    fn reconciliar_conserva_la_pendiente_si_el_rebloqueo_de_la_identidad_deseada_falla() {
+    fn el_reintento_periodico_no_descorta_una_identidad_redeseada_tras_un_block_fallido() {
         let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
         e.bloquear(1000, 42).expect("uid viejo");
         e.bloquear(2000, 42).expect("reciclado bajo otro uid");
-        assert_eq!(e.limpiezas_pendientes(), 1);
+        e.limpiar(42).expect("limpia el uid nuevo");
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (0, 1));
 
+        // (1000,42) vuelve a ser deseada, pero el block falla.
         e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
-        let mut deseados = HashMap::new();
-        deseados.insert(42u32, 1000u32);
-        let vivos: HashSet<u32> = std::iter::once(42).collect();
-        let errores = e.reconciliar(&deseados, &vivos);
-
-        assert!(!errores.is_empty(), "el re-bloqueo falla y sube el error");
-        assert_eq!(e.marcados(), 1, "marcados sigue con el uid 2000");
+        assert!(e.bloquear(1000, 42).is_err());
         assert_eq!(
             e.limpiezas_pendientes(),
-            1,
-            "la huérfana (1000,42) se conserva"
+            0,
+            "la identidad deseada no queda pendiente"
         );
+
+        let errores = e.reintentar_limpiezas_pendientes();
+        assert!(errores.is_empty(), "{errores:?}");
         assert!(
             !e.firewall.motor.quitados.contains(&clave(1000, 42)),
-            "no se descorta la identidad deseada: {:?}",
+            "la clave deseada se preserva: {:?}",
             e.firewall.motor.quitados
         );
     }
