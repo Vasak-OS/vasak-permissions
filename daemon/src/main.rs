@@ -2365,7 +2365,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Re-leer `resolv.conf` por si cambió el resolvedor del sistema
                 // (M2, PR-C), y bajar las IPs de dominio vencidas por TTL (PR-B).
                 firewall::resolver::refrescar(&ctx);
-                firewall::dominio::barrer(&ctx, firewall::dominio::ahora_epoch())
+                firewall::dominio::barrer(&ctx, firewall::dominio::ahora_epoch());
+                // Reintentar las limpiezas M0 que quedaron pendientes (un `unblock`
+                // de BPF que falló de verdad, o una clave huérfana por reciclaje de
+                // pid): sin esto el reintento espera a un cambio de switch o a un
+                // exec posterior del pid (#148). Se barre `/proc` sólo cuando hay
+                // algo pendiente —el caso normal es que no— para no escanearlo cada
+                // 30 s sin necesidad; el chequeo toma el candado del enforcer un
+                // instante y lo suelta antes del scan.
+                let hay_pendientes = ctx
+                    .enforcer
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|e| e.hay_limpiezas_pendientes()))
+                    .unwrap_or(false);
+                if hay_pendientes {
+                    firewall::enrolar::resincronizar(&ctx);
+                }
             })
             .await;
         }

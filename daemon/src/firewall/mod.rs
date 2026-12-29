@@ -424,6 +424,25 @@ pub struct Enforcer<M: MotorBpf = MotorAya> {
     firewall: Firewall<M>,
     /// `pid → uid` de los que tenemos marcados con el kill-switch de M0.
     marcados: HashMap<u32, u32>,
+    /// Las claves M0 `(uid, pid)` cuyo borrado del mapa BPF **falló de verdad** (no
+    /// el ENOENT de clave ausente, que es éxito), o que quedaron **huérfanas** al
+    /// re-bloquearse el pid bajo otro uid. Se reintenta su borrado en cada
+    /// [`Self::reconciliar`] hasta que tenga éxito.
+    ///
+    /// # Por qué una tabla aparte de `marcados`
+    ///
+    /// `marcados` es `pid → uid` (un uid por pid): guarda el **corte deseado** de
+    /// cada pid vivo. Pero una limpieza fallida es una clave de un pid que ya
+    /// debería estar libre, y su identidad es `(uid, pid)` **completa**. Si se
+    /// dejara sólo en `marcados`, un re-bloqueo del mismo pid bajo otro uid
+    /// —`bloquear` sobrescribe `marcados[pid]`— borraría el único rastro del uid
+    /// viejo y su clave BPF quedaría cortando para siempre, sin reintento (#148).
+    /// Guardarla acá, por identidad completa, la hace inmune a ese reciclaje.
+    ///
+    /// Fail-closed: mientras una clave siga acá su pid queda cortado de más (sólo
+    /// niega `connect()` si vuelven a coincidir ese uid y ese pid juntos), nunca de
+    /// menos.
+    limpiezas_pendientes: BTreeSet<(u32, u32)>,
     /// Los pids enrolados por una regla de dominio (M2) y las IPs que les tenemos
     /// cortadas ahora mismo en `DOMAIN_BLOCKED`. Es el espejo en userspace del
     /// mapa BPF: hace falta para quitar las entradas al salir el pid (su `/proc`
@@ -453,6 +472,7 @@ impl<M: MotorBpf> Enforcer<M> {
         Self {
             firewall,
             marcados: HashMap::new(),
+            limpiezas_pendientes: BTreeSet::new(),
             dominio: HashMap::new(),
             resolvedores: HashSet::new(),
             forzar_dns: false,
@@ -469,9 +489,22 @@ impl<M: MotorBpf> Enforcer<M> {
     /// Marca `(uid, pid)` y lo anota como vivo. Idempotente. Fail-closed: si la
     /// escritura del mapa falla, **no** lo anota —no fingimos que está cortado— y
     /// devuelve el error.
+    ///
+    /// Si el pid ya estaba marcado con **otro** uid —el kernel lo recicló para un
+    /// proceso de otro usuario—, la clave BPF del uid viejo queda huérfana: este
+    /// `marcados[pid]` la pisa y nadie más la reclamaría. Se anota en
+    /// [`Self::limpiezas_pendientes`] para que [`Self::reconciliar`] reintente su
+    /// borrado (#148). Y si lo que se re-bloquea es esa misma identidad `(uid, pid)`
+    /// que estaba pendiente de limpiar, deja de estarlo: ahora está cortada a
+    /// propósito.
     pub fn bloquear(&mut self, uid: u32, pid: u32) -> Result<(), String> {
         self.firewall.block(uid, pid)?;
-        self.marcados.insert(pid, uid);
+        if let Some(uid_viejo) = self.marcados.insert(pid, uid) {
+            if uid_viejo != uid {
+                self.limpiezas_pendientes.insert((uid_viejo, pid));
+            }
+        }
+        self.limpiezas_pendientes.remove(&(uid, pid));
         Ok(())
     }
 
@@ -506,16 +539,30 @@ impl<M: MotorBpf> Enforcer<M> {
                 tracing::warn!("Cortafuegos (forzar resolvedor): al limpiar el pid {pid}: {e}");
             }
         }
-        // Sólo sacamos el pid de `marcados` cuando el `unblock` tiene éxito. El
-        // ENOENT de «la clave no estaba» ya lo trata `unblock` como éxito (ver
-        // [`es_clave_ausente`]), así que acá un `Err` es un fallo real del borrado
-        // del mapa BPF: el pid sigue cortado de verdad. Dejarlo marcado —no
-        // quitarlo— hace que un barrido posterior ([`Self::reconciliar`]) lo
-        // reintente, en vez de que el corte quede pegado hasta que el proceso
-        // salga. Fail-closed: ante la duda, el pid queda cortado y marcado.
+        self.bajar_kill_switch_m0(pid)
+    }
+
+    /// Baja la clave M0 `(uid, pid)` del pid marcado y lleva la contabilidad de
+    /// reintentos. Es el núcleo M0 que comparten [`Self::limpiar`] y
+    /// [`Self::desmarcar_kill_switch`].
+    ///
+    /// Sólo saca el pid de `marcados` cuando el `unblock` tiene éxito. El ENOENT de
+    /// «la clave no estaba» ya lo trata `unblock` como éxito (ver
+    /// [`es_clave_ausente`]), así que acá un `Err` es un fallo real del borrado del
+    /// mapa BPF: el pid sigue cortado de verdad. Ante ese fallo deja el pid
+    /// **marcado** —que un barrido posterior ([`Self::reconciliar`]) lo reintente
+    /// como sobrante, #146— y además anota la clave por identidad completa en
+    /// [`Self::limpiezas_pendientes`], para que el reintento sobreviva a que el pid
+    /// se re-bloquee bajo otro uid (#148). Ante éxito la saca de las dos tablas.
+    /// Fail-closed: ante la duda, el pid queda cortado.
+    fn bajar_kill_switch_m0(&mut self, pid: u32) -> Result<(), String> {
         if let Some(&uid) = self.marcados.get(&pid) {
-            self.firewall.unblock(uid, pid)?;
+            if let Err(e) = self.firewall.unblock(uid, pid) {
+                self.limpiezas_pendientes.insert((uid, pid));
+                return Err(e);
+            }
             self.marcados.remove(&pid);
+            self.limpiezas_pendientes.remove(&(uid, pid));
         }
         Ok(())
     }
@@ -530,13 +577,11 @@ impl<M: MotorBpf> Enforcer<M> {
     ///
     /// Conserva el reintento de #146 igual que `limpiar`: si el borrado del mapa
     /// BPF falla de verdad, el pid queda marcado para que el próximo barrido lo
-    /// reintente (fail-closed), en vez de darlo por descortado.
+    /// reintente (fail-closed), en vez de darlo por descortado. El reintento se
+    /// lleva por identidad completa en [`Self::limpiezas_pendientes`] (#148), igual
+    /// que en `limpiar`, vía el núcleo M0 compartido.
     fn desmarcar_kill_switch(&mut self, pid: u32) -> Result<(), String> {
-        if let Some(&uid) = self.marcados.get(&pid) {
-            self.firewall.unblock(uid, pid)?;
-            self.marcados.remove(&pid);
-        }
-        Ok(())
+        self.bajar_kill_switch_m0(pid)
     }
 
     /// Lleva el bloqueo por dominio de un pid al día. `tiene_reglas` dice si su
@@ -834,13 +879,60 @@ impl<M: MotorBpf> Enforcer<M> {
                 errores.push(e);
             }
         }
+
+        // Reintentar las limpiezas M0 pendientes: claves `(uid, pid)` cuyo borrado
+        // falló de verdad, o que quedaron huérfanas al re-bloquearse el pid bajo
+        // otro uid (#148). El loop de sobrantes de arriba sólo alcanza las que
+        // `marcados` todavía apunta por su identidad actual; éstas son las que ese
+        // loop no puede reclamar.
+        let pendientes: Vec<(u32, u32)> = self.limpiezas_pendientes.iter().copied().collect();
+        for (uid, pid) in pendientes {
+            // Si `marcados` todavía apunta a esta misma identidad, el loop de
+            // sobrantes ya la reintentó vía `limpiar`/`desmarcar_kill_switch` (que
+            // la sacan de pendientes al tener éxito): no la tocamos de nuevo acá,
+            // para no reintentar dos veces ni duplicar el error.
+            if self.marcados.get(&pid) == Some(&uid) {
+                continue;
+            }
+            // La misma identidad volvió a ser deseada (está cortada a propósito):
+            // ya no es una limpieza pendiente. El loop de deseados de arriba la
+            // re-bloqueó y `bloquear` la sacó de pendientes; esto es defensivo.
+            if deseados.get(&pid) == Some(&uid) {
+                self.limpiezas_pendientes.remove(&(uid, pid));
+                continue;
+            }
+            // Huérfana de verdad: su pid está libre o re-bloqueado bajo otro uid.
+            // Reintentamos borrar su clave BPF por identidad completa. Al tener
+            // éxito (ENOENT incluido) se saca; si falla, se deja para el próximo
+            // barrido (fail-closed).
+            match self.firewall.unblock(uid, pid) {
+                Ok(()) => {
+                    self.limpiezas_pendientes.remove(&(uid, pid));
+                }
+                Err(e) => errores.push(e),
+            }
+        }
         errores
+    }
+
+    /// Si hay limpiezas M0 pendientes de reintento: claves `(uid, pid)` cuyo
+    /// `unblock` falló de verdad o que quedaron huérfanas al re-bloquearse el pid
+    /// bajo otro uid. El barrido periódico la consulta para resincronizar sólo
+    /// cuando hace falta, sin barrer `/proc` en cada vuelta (#148).
+    pub fn hay_limpiezas_pendientes(&self) -> bool {
+        !self.limpiezas_pendientes.is_empty()
     }
 
     /// Cuántos pids hay marcados ahora mismo. Para las pruebas y el diagnóstico.
     #[cfg(test)]
     pub fn marcados(&self) -> usize {
         self.marcados.len()
+    }
+
+    /// Cuántas limpiezas M0 quedan pendientes de reintento. Para las pruebas.
+    #[cfg(test)]
+    pub fn limpiezas_pendientes(&self) -> usize {
+        self.limpiezas_pendientes.len()
     }
 }
 
