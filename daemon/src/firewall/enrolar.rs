@@ -171,13 +171,13 @@ pub(crate) fn identidad_de(pid: u32) -> Option<(u32, String)> {
 /// detectar un reciclaje y no conservar el corte de un dueño que ya salió (#154 F2).
 /// `None` si no se puede leer (el pid ya no está). Un `exec` **conserva** el starttime
 /// (es la misma tarea): no distingue un `exec` perdido, límite documentado en la guarda.
-pub(crate) fn leer_arranque(pid: u32) -> Option<u64> {
+pub(crate) fn read_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // El campo 2 (`comm`) va entre paréntesis y puede traer espacios y paréntesis, así
     // que se corta después del ÚLTIMO ')'. Lo que sigue arranca en el campo 3
     // (`state`), de modo que el starttime (campo 22) es el índice 19 de esa cola.
-    let cola = stat.rsplit_once(')')?.1;
-    cola.split_whitespace().nth(19)?.parse().ok()
+    let tail = stat.rsplit_once(')')?.1;
+    tail.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Aplica una acción sobre el enforcer compartido, registrando ruidoso cualquier
@@ -188,7 +188,7 @@ fn aplicar<M: MotorBpf>(
     uid: u32,
     pid: u32,
     exe: &str,
-    arranque: u64,
+    start_time: u64,
 ) {
     if accion == Accion::Nada {
         return;
@@ -203,7 +203,7 @@ fn aplicar<M: MotorBpf>(
         // Se anota la identidad (exe + starttime) al marcar para que el barrido pueda
         // decidir después si el pid sigue cortado sin re-leer su `/proc/PID/exe`, y
         // detectar un reciclaje por el starttime (#154). `Limpiar` los ignora.
-        Accion::Bloquear => enf.bloquear_exe(uid, pid, exe, arranque),
+        Accion::Bloquear => enf.block_with_identity(uid, pid, exe, start_time),
         Accion::Limpiar => enf.limpiar(pid),
         Accion::Nada => return,
     };
@@ -227,9 +227,9 @@ pub fn atender_evento<M: MotorBpf>(ctx: &Contexto<M>, evento: Evento, pid: u32) 
     // El starttime del pid vivo, para anotarlo con el corte y poder detectar después
     // un reciclaje del pid (#154 F2). `0` si no se puede leer (= desconocido, nunca
     // cuenta como reciclaje en la guarda).
-    let arranque = leer_arranque(pid).unwrap_or(0);
+    let start_time = read_start_time(pid).unwrap_or(0);
     let cortado = esta_cortado(&ctx.red, uid, &exe);
-    aplicar(ctx, decidir(evento, cortado), uid, pid, &exe, arranque);
+    aplicar(ctx, decidir(evento, cortado), uid, pid, &exe, start_time);
 
     // M2 — bloqueo por dominio: enrola/reconcilia los pids de un binario con regla
     // de dominio con las IPs que el snoop resolvió. Para un binario sin reglas y un
@@ -238,7 +238,7 @@ pub fn atender_evento<M: MotorBpf>(ctx: &Contexto<M>, evento: Evento, pid: u32) 
 }
 
 /// Las dos fotos de `/proc` que [`barrer_proc`] arma para
-/// [`super::Enforcer::reconciliar_con`]: el **estado deseado** (`pid → (uid, exe,
+/// [`super::Enforcer::reconcile_with`]: el **estado deseado** (`pid → (uid, exe,
 /// arranque)` de los cortados: el uid real, el ejecutable y el *starttime* con que
 /// corresponde marcarlos) y el conjunto de **pids vivos** (los que tienen entrada
 /// `/proc/PID`). El ejecutable viaja en el estado deseado para que el enforcer lo
@@ -247,7 +247,7 @@ pub fn atender_evento<M: MotorBpf>(ctx: &Contexto<M>, evento: Evento, pid: u32) 
 /// quedó ilegible— (#154); el starttime, para detectar un reciclaje del pid (#154 F2).
 type FotoProc = (HashMap<u32, (u32, String, u64)>, HashSet<u32>);
 
-/// Barre `/proc` y devuelve dos fotos para [`super::Enforcer::reconciliar_con`]: el
+/// Barre `/proc` y devuelve dos fotos para [`super::Enforcer::reconcile_with`]: el
 /// **estado deseado** (`pid → (uid, exe)` de los procesos vivos cuyo ejecutable está
 /// cortado para su uid) y el conjunto de **pids vivos** (todo pid con entrada
 /// `/proc/PID`). El segundo lo usa `reconciliar` para distinguir, entre sus
@@ -273,9 +273,9 @@ type FotoProc = (HashMap<u32, (u32, String, u64)>, HashSet<u32>);
 /// una foto inservible.
 pub fn barrer_proc(red: &RedCortada) -> Option<FotoProc> {
     // La identidad de producción es el uid + exe de `identidad_de` más el starttime de
-    // `leer_arranque` (`0` si no se puede leer): el enforcer anota los tres al marcar.
+    // `read_start_time` (`0` si no se puede leer): el enforcer anota los tres al marcar.
     barrer_proc_con(red, |pid| {
-        identidad_de(pid).map(|(uid, exe)| (uid, exe, leer_arranque(pid).unwrap_or(0)))
+        identidad_de(pid).map(|(uid, exe)| (uid, exe, read_start_time(pid).unwrap_or(0)))
     })
 }
 
@@ -309,12 +309,12 @@ where
         // zombie: `/proc/PID/exe` da `ENOENT`): la liveness no depende de poder
         // leer el ejecutable.
         vivos.insert(pid);
-        if let Some((uid, exe, arranque)) = identidad(pid) {
+        if let Some((uid, exe, start_time)) = identidad(pid) {
             if esta_cortado(red, uid, &exe) {
                 // La identidad (exe + starttime) viaja con el deseado: el enforcer la
                 // anota al marcar para juzgar después si el pid sigue cortado sin
                 // re-leer `/proc` (#154) y detectar un reciclaje por el starttime (F2).
-                deseados.insert(pid, (uid, exe, arranque));
+                deseados.insert(pid, (uid, exe, start_time));
             }
         }
     }
@@ -374,19 +374,19 @@ where
     //   tomado `self.marcados` está al día, así que releerla cierra la carrera entre la
     //   foto y los handlers de eventos —no re-marca un pid que ya salió, no descorta uno
     //   que un handler marcó tras la foto— (#152). Por eso la foto de `vivos` se ignora.
-    // - `arranque_de`: el starttime vivo del pid (`None` si no se puede leer). La guarda
+    // - `start_time_of`: el starttime vivo del pid (`None` si no se puede leer). La guarda
     //   rechaza conservar un corte sólo si prueba un reciclaje —starttime vivo legible y
     //   distinto al anotado—; así un pid reciclado tras un Exit perdido no hereda el corte
     //   del dueño viejo y el barrido vuelve a su auto-curado (#154 F2). Fail-closed.
-    // - `sigue_cortado`: si un `(uid, exe)` sigue cortado por la política viva
+    // - `still_cut`: si un `(uid, exe)` sigue cortado por la política viva
     //   (`ctx.red`). Deja conservar el M0 de un pid marcado y vivo cuyo exe anotado
     //   sigue cortado aunque su `/proc/PID/exe` actual sea ilegible/borrado/renombrado
     //   (#154). `red` se bloquea y libera dentro del cierre, nunca sostenido a través
     //   del enforcer (el orden es enforcer ⊃ red; nada toma red y después el enforcer).
-    for e in enf.reconciliar_con(
+    for e in enf.reconcile_with(
         &deseados,
         |pid| std::path::Path::new(&format!("/proc/{pid}")).exists(),
-        leer_arranque,
+        read_start_time,
         |uid, exe| esta_cortado(&ctx.red, uid, exe),
     ) {
         tracing::error!("Cortafuegos (resincronización): {e}");
@@ -616,7 +616,7 @@ mod tests {
     }
 
     /// #154 de punta a punta con los cierres REALES de `resincronizar_con`
-    /// (`/proc/PID` existe, `leer_arranque`, `esta_cortado` sobre `ctx.red`): el pid
+    /// (`/proc/PID` existe, `read_start_time`, `esta_cortado` sobre `ctx.red`): el pid
     /// propio quedó marcado con su identidad real y la foto de `/proc` ya no lo trae
     /// como deseado (su exe actual no clasifica). Sigue vivo, es la misma encarnación
     /// y su exe anotado sigue cortado: se conserva el corte.
@@ -626,13 +626,13 @@ mod tests {
         fijar(&red, mi_uid(), &mi_exe(), true);
         let ctx = ctx_con_falso(red);
         let pid = std::process::id();
-        let arranque = leer_arranque(pid).expect("el starttime propio se tiene que poder leer");
+        let start_time = read_start_time(pid).expect("el starttime propio se tiene que poder leer");
         ctx.enforcer
             .lock()
             .unwrap()
             .as_mut()
             .unwrap()
-            .bloquear_exe(mi_uid(), pid, &mi_exe(), arranque)
+            .block_with_identity(mi_uid(), pid, &mi_exe(), start_time)
             .expect("M0");
 
         resincronizar_con(&ctx, |_| Some((HashMap::new(), HashSet::new())));
@@ -655,13 +655,13 @@ mod tests {
         fijar(&red, mi_uid(), &mi_exe(), true);
         let ctx = ctx_con_falso(red);
         let pid = std::process::id();
-        let arranque = leer_arranque(pid).expect("el starttime propio se tiene que poder leer");
+        let start_time = read_start_time(pid).expect("el starttime propio se tiene que poder leer");
         ctx.enforcer
             .lock()
             .unwrap()
             .as_mut()
             .unwrap()
-            .bloquear_exe(mi_uid(), pid, &mi_exe(), arranque + 1)
+            .block_with_identity(mi_uid(), pid, &mi_exe(), start_time + 1)
             .expect("M0");
 
         resincronizar_con(&ctx, |_| Some((HashMap::new(), HashSet::new())));
@@ -670,14 +670,14 @@ mod tests {
         assert_eq!(guard.as_ref().unwrap().marcados(), 0);
     }
 
-    /// `leer_arranque` lee el starttime (campo 22) y devuelve `None` para un pid
+    /// `read_start_time` lee el starttime (campo 22) y devuelve `None` para un pid
     /// que no existe.
     #[test]
     fn leer_arranque_da_el_starttime_del_pid_propio_y_none_si_no_existe() {
-        let a = leer_arranque(std::process::id()).expect("starttime propio");
+        let a = read_start_time(std::process::id()).expect("starttime propio");
         assert!(a > 0, "el starttime de un proceso vivo no es 0");
-        assert_eq!(leer_arranque(std::process::id()), Some(a), "es estable");
-        assert_eq!(leer_arranque(u32::MAX), None);
+        assert_eq!(read_start_time(std::process::id()), Some(a), "es estable");
+        assert_eq!(read_start_time(u32::MAX), None);
     }
 
     /// #150: al apagar el switch de red de una app con regla de dominio, el barrido
