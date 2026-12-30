@@ -712,7 +712,7 @@ mod tests {
             let enf = guard.as_mut().unwrap();
             enf.bloquear(1000, pid).expect("uid viejo");
             enf.bloquear(2000, pid).expect("reciclado bajo otro uid");
-            assert!(enf.hay_limpiezas_pendientes());
+            assert!(enf.hay_pendientes_m0());
         }
 
         resincronizar(&ctx);
@@ -725,7 +725,7 @@ mod tests {
             "la clave huérfana tiene que borrarse: {:?}",
             enf.motor().quitados
         );
-        assert!(!enf.hay_limpiezas_pendientes());
+        assert!(!enf.hay_pendientes_m0());
     }
 
     /// `barrer_proc` con un `/proc` legible entrega foto (`Some`). El camino `None`

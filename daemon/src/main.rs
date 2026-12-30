@@ -2379,9 +2379,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // normal es que no haya nada pendiente y el walk sea trivial.
                 if let Ok(mut guard) = ctx.enforcer.lock() {
                     if let Some(enf) = guard.as_mut() {
-                        if enf.hay_limpiezas_pendientes() {
-                            for e in enf.reintentar_limpiezas_pendientes() {
-                                tracing::error!("Cortafuegos (reintento de limpiezas M0): {e}");
+                        if enf.hay_pendientes_m0() {
+                            for e in enf.reintentar_pendientes_m0() {
+                                tracing::error!("Cortafuegos (reintento de pendientes M0): {e}");
                             }
                         }
                     }
