@@ -1029,6 +1029,19 @@ impl<M: MotorBpf> Enforcer<M> {
         for (&pid, (uid, exe, start_time)) in deseados {
             let uid = *uid;
             let start_time = *start_time;
+            // La foto quedó vieja para este pid si su starttime vivo es legible y
+            // DISTINTO al anotado en ella: el kernel recicló el (uid, pid) después de
+            // tomarla. No se actúa sobre esa entrada con datos de una encarnación
+            // muerta —ni se re-marca (re-cortaría a un proceso inocente reciclado), ni
+            // se refresca la identidad (pisaría la que un handler acaba de anotar para
+            // el pid vivo, y la guarda de sobrantes, al ver el starttime vivo distinto
+            // del anotado-viejo, le bajaría un corte válido: fail-open)—. La limpieza
+            // pendiente sí se drena igual (es la del (uid, pid) viejo; dejarla haría
+            // que el reintento desbloquee al proceso nuevo). Un `exec` conserva el
+            // starttime, así que esto no cubre el `exec` perdido: ese es el límite
+            // documentado en la guarda de sobrantes.
+            let foto_obsoleta =
+                start_time != 0 && matches!(start_time_of(pid), Some(vivo) if vivo != start_time);
             // Re-bloqueamos si el pid no está marcado, o si lo está pero con OTRO
             // uid. El uid importa porque desde que `limpiar` conserva el marcador
             // cuando el borrado del mapa falla de verdad, un pid puede quedar
@@ -1044,7 +1057,9 @@ impl<M: MotorBpf> Enforcer<M> {
                 // limpió entretanto, re-marcarlo dejaría una clave M0 colgada que
                 // podría cortarle la red a otro proceso que recicle el (uid, pid). Se
                 // relee la liveness fresca; si salió, se saltea (su Exit ya limpió).
-                if !vive(pid) {
+                // Y si la foto quedó vieja por un reciclaje, tampoco: re-marcaría al
+                // proceso nuevo con la identidad del muerto.
+                if foto_obsoleta || !vive(pid) {
                     continue;
                 }
                 if let Err(e) = self.block_with_identity(uid, pid, exe, start_time) {
@@ -1068,8 +1083,9 @@ impl<M: MotorBpf> Enforcer<M> {
                 // exe ilegible, bajándole el M0. Sólo se entra acá con el pid vivo y
                 // deseado bajo el mismo uid, así que la identidad de la foto es la suya.
                 // Sólo con exe no vacío, para no pisar una anotación buena con el
-                // placeholder de pruebas.
-                if !exe.is_empty() {
+                // placeholder de pruebas, y sólo si la foto no quedó vieja (si el pid
+                // se recicló, `foto_obsoleta` evita pisar la identidad fresca).
+                if !exe.is_empty() && !foto_obsoleta {
                     // Si la foto no pudo leer el starttime (`0`) pero ya había uno bueno
                     // anotado, se conserva el viejo: degradarlo a `0` apagaría la
                     // detección de reciclaje para ese pid.
@@ -3802,6 +3818,60 @@ mod tests {
             e.marked_identity_of(42),
             Some(("/appnuevo".to_string(), 222))
         );
+    }
+
+    /// Una foto vieja (tomada antes de un reciclaje) no pisa la identidad fresca que
+    /// un handler anotó para el pid vivo: el starttime vivo (222) difiere del de la
+    /// entrada (111), así que esa entrada es de una encarnación muerta.
+    #[test]
+    fn reconciliar_con_una_foto_vieja_no_pisa_la_identidad_fresca_del_pid_reciclado() {
+        let mut e = enforcer_falso();
+        e.block_with_identity(2000, 42, "/appnuevo", 222)
+            .expect("M0");
+        let foto_vieja = HashMap::from([(42, (2000, "/appviejo".to_string(), 111))]);
+
+        let errores = e.reconcile_with(
+            &foto_vieja,
+            |_| true,
+            |_| Some(222),
+            |uid, exe| uid == 2000 && (exe == "/appviejo" || exe == "/appnuevo"),
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(
+            e.marked_identity_of(42),
+            Some(("/appnuevo".to_string(), 222)),
+            "la foto de la encarnación muerta no refresca la identidad"
+        );
+    }
+
+    /// Fail-open end-to-end: tras una foto vieja, el pid pierde su exe legible y el
+    /// barrido de sobrantes debe conservar el corte válido. Sin la guarda de frescura
+    /// la foto pisaba la identidad con `("/appviejo", 111)`, sobrantes veía 222 != 111,
+    /// lo tomaba por reciclado y le bajaba el corte a un proceso que seguía cortado.
+    #[test]
+    fn reconciliar_con_una_foto_vieja_no_baja_el_corte_valido_en_el_barrido_siguiente() {
+        let mut e = enforcer_falso();
+        e.block_with_identity(2000, 42, "/appnuevo", 222)
+            .expect("M0");
+        assert_eq!(e.marcados(), 1);
+        let corta_ambas =
+            |uid: u32, exe: &str| uid == 2000 && (exe == "/appviejo" || exe == "/appnuevo");
+
+        let foto_vieja = HashMap::from([(42, (2000, "/appviejo".to_string(), 111))]);
+        let errores = e.reconcile_with(&foto_vieja, |_| true, |_| Some(222), corta_ambas);
+        assert!(errores.is_empty(), "{errores:?}");
+
+        // El pid ya no clasifica (exe ilegible): sólo la identidad anotada lo salva.
+        let errores = e.reconcile_with(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(222),
+            |uid, exe| uid == 2000 && exe == "/appnuevo",
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "el corte válido se conserva");
     }
 
     /// Tras bajar el corte de un pid reciclado no quedan limpiezas pendientes ni
