@@ -50,6 +50,16 @@ export const KNOWN_RESOURCES = [
 	// de ejecutables— para diagnosticar problemas (la habilidad de diagnóstico de
 	// Lince). Como `files` y `web`: consentimiento y visibilidad, no una frontera.
 	'diagnostics',
+	// Leer el estado del sistema —uso de CPU y memoria, batería, red y procesos en
+	// ejecución— para responder (la habilidad de estado de Lince). Como `files` y
+	// `web`: consentimiento y visibilidad, no una frontera.
+	'status',
+	// Leer los registros de la sesión y del sistema —el journal— para diagnosticar
+	// problemas (la habilidad de logs de Lince). Un solo recurso para los dos
+	// journals; el corte real del journal de sistema es el grupo `systemd-journal`,
+	// no este permiso. Como `files` y `web`: consentimiento y visibilidad, no una
+	// frontera.
+	'logs',
 ] as const;
 
 export type KnownResource = (typeof KNOWN_RESOURCES)[number];

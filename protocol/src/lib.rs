@@ -328,7 +328,10 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
     // la web y leer páginas por cuenta de la persona—, del mismo tipo que
     // `files`: consentimiento y visibilidad, no una frontera. `diagnostics` es su
     // habilidad de diagnóstico —leer la salud del sistema para explicarla—, del
-    // mismo tipo que `files` y `web`.
+    // mismo tipo que `files` y `web`. `status` es su habilidad de estado —CPU,
+    // memoria, batería, red y procesos— y `logs` su habilidad de registros —el
+    // journal de la sesión y del sistema—: las dos, del mismo tipo que `files`,
+    // `web` y `diagnostics`.
     (
         "/usr/bin/vasak-assistant",
         &[
@@ -338,6 +341,8 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
             "files",
             "web",
             "diagnostics",
+            "status",
+            "logs",
         ],
     ),
 ];
@@ -702,6 +707,29 @@ pub enum Resource {
     /// verificación del lado del asistente, no este permiso (`is_enforceable` es
     /// falso).
     Diagnostics,
+    /// Leer el estado del sistema que Lince necesita para responder sobre él: uso
+    /// de CPU y memoria, batería, red y procesos en ejecución (la habilidad de
+    /// estado del asistente).
+    ///
+    /// Como `files`, `web` y `diagnostics`, es **consentimiento y visibilidad, no
+    /// una frontera**: no lo sirve ningún demonio que se pueda confiar para cortar
+    /// el acceso —lo lee Lince de `/proc` y de la batería, que cualquier proceso
+    /// de la sesión puede leer—. Negarlo apaga el camino de estado de Lince; que
+    /// la lectura quede dentro de lo concedido es la verificación del lado del
+    /// asistente, no este permiso (`is_enforceable` es falso).
+    Status,
+    /// Leer los registros del sistema que Lince necesita para diagnosticar: el
+    /// journal de la sesión y, cuando la cuenta puede verlo, el del sistema (la
+    /// habilidad de registros del asistente).
+    ///
+    /// Un solo recurso para los dos journals. Como `files`, `web` y
+    /// `diagnostics`, es **consentimiento y visibilidad, no una frontera**: el
+    /// corte real del journal de sistema es la pertenencia al grupo
+    /// `systemd-journal`, no este permiso —sin ella, `journalctl --system` no
+    /// devuelve nada—. Negarlo apaga el camino de registros de Lince; que la
+    /// lectura quede dentro de lo concedido es la verificación del lado del
+    /// asistente, no este permiso (`is_enforceable` es falso).
+    Logs,
     /// Access to one capability of the user's online accounts.
     #[serde(rename = "account")]
     Account(AccountResource),
@@ -841,6 +869,8 @@ impl Resource {
                 | Resource::Files
                 | Resource::Web
                 | Resource::Diagnostics
+                | Resource::Status
+                | Resource::Logs
                 | Resource::SecondScreen
                 // `input` lo consulta `vasak-connect` antes de inyectar entrada
                 // del teléfono pareado, así que negarlo corta esa inyección y
@@ -891,6 +921,8 @@ impl Resource {
             Resource::Files => "files".into(),
             Resource::Web => "web".into(),
             Resource::Diagnostics => "diagnostics".into(),
+            Resource::Status => "status".into(),
+            Resource::Logs => "logs".into(),
             Resource::Account(capability) => format!("account.{}", capability.as_id()),
             Resource::Store(area) => format!("store.{}", area.as_id()),
         }
@@ -917,6 +949,8 @@ impl Resource {
             "files" => Some(Resource::Files),
             "web" => Some(Resource::Web),
             "diagnostics" => Some(Resource::Diagnostics),
+            "status" => Some(Resource::Status),
+            "logs" => Some(Resource::Logs),
             _ => None,
         }
     }
