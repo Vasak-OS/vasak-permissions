@@ -328,7 +328,10 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
     // la web y leer páginas por cuenta de la persona—, del mismo tipo que
     // `files`: consentimiento y visibilidad, no una frontera. `diagnostics` es su
     // habilidad de diagnóstico —leer la salud del sistema para explicarla—, del
-    // mismo tipo que `files` y `web`.
+    // mismo tipo que `files` y `web`. `status` es su habilidad de estado —CPU,
+    // memoria, batería, red y procesos— y `logs` su habilidad de registros —el
+    // journal de la sesión y del sistema—: las dos, del mismo tipo que `files`,
+    // `web` y `diagnostics`.
     (
         "/usr/bin/vasak-assistant",
         &[
@@ -338,6 +341,8 @@ pub const SCOPED_BINARIES: [(&str, &[&str]); 7] = [
             "files",
             "web",
             "diagnostics",
+            "status",
+            "logs",
         ],
     ),
 ];
@@ -702,6 +707,29 @@ pub enum Resource {
     /// verificación del lado del asistente, no este permiso (`is_enforceable` es
     /// falso).
     Diagnostics,
+    /// Leer el estado del sistema que Lince necesita para responder sobre él: uso
+    /// de CPU y memoria, batería, red y procesos en ejecución (la habilidad de
+    /// estado del asistente).
+    ///
+    /// Como `files`, `web` y `diagnostics`, es **consentimiento y visibilidad, no
+    /// una frontera**: no lo sirve ningún demonio que se pueda confiar para cortar
+    /// el acceso —lo lee Lince de `/proc` y de la batería, que cualquier proceso
+    /// de la sesión puede leer—. Negarlo apaga el camino de estado de Lince; que
+    /// la lectura quede dentro de lo concedido es la verificación del lado del
+    /// asistente, no este permiso (`is_enforceable` es falso).
+    Status,
+    /// Leer los registros del sistema que Lince necesita para diagnosticar: el
+    /// journal de la sesión y, cuando la cuenta puede verlo, el del sistema (la
+    /// habilidad de registros del asistente).
+    ///
+    /// Un solo recurso para los dos journals. Como `files`, `web` y
+    /// `diagnostics`, es **consentimiento y visibilidad, no una frontera**: el
+    /// corte real del journal de sistema es la pertenencia al grupo
+    /// `systemd-journal`, no este permiso —sin ella, `journalctl --system` no
+    /// devuelve nada—. Negarlo apaga el camino de registros de Lince; que la
+    /// lectura quede dentro de lo concedido es la verificación del lado del
+    /// asistente, no este permiso (`is_enforceable` es falso).
+    Logs,
     /// Access to one capability of the user's online accounts.
     #[serde(rename = "account")]
     Account(AccountResource),
@@ -841,6 +869,8 @@ impl Resource {
                 | Resource::Files
                 | Resource::Web
                 | Resource::Diagnostics
+                | Resource::Status
+                | Resource::Logs
                 | Resource::SecondScreen
                 // `input` lo consulta `vasak-connect` antes de inyectar entrada
                 // del teléfono pareado, así que negarlo corta esa inyección y
@@ -891,6 +921,8 @@ impl Resource {
             Resource::Files => "files".into(),
             Resource::Web => "web".into(),
             Resource::Diagnostics => "diagnostics".into(),
+            Resource::Status => "status".into(),
+            Resource::Logs => "logs".into(),
             Resource::Account(capability) => format!("account.{}", capability.as_id()),
             Resource::Store(area) => format!("store.{}", area.as_id()),
         }
@@ -917,6 +949,8 @@ impl Resource {
             "files" => Some(Resource::Files),
             "web" => Some(Resource::Web),
             "diagnostics" => Some(Resource::Diagnostics),
+            "status" => Some(Resource::Status),
+            "logs" => Some(Resource::Logs),
             _ => None,
         }
     }
@@ -1399,6 +1433,8 @@ mod tests {
             Resource::Files,
             Resource::Web,
             Resource::Diagnostics,
+            Resource::Status,
+            Resource::Logs,
             Resource::Account(AccountResource::Email),
             Resource::Account(AccountResource::Calendar),
             Resource::Account(AccountResource::Contacts),
@@ -1902,6 +1938,75 @@ mod enforcement_tests {
         assert!(!may_request("/usr/bin/vasak-file-manager", "diagnostics"));
         assert!(!may_request("/usr/bin/vasak-settings", "diagnostics"));
     }
+
+    /// `status` y `logs` se escriben así en disco: si el texto cambia, la
+    /// decisión guardada deja de coincidir y se vuelve a preguntar.
+    #[test]
+    fn los_recursos_status_y_logs_se_escriben_status_y_logs() {
+        assert_eq!(Resource::Status.as_id(), "status");
+        assert_eq!(Resource::from_id("status"), Some(Resource::Status));
+        assert_eq!(Resource::Logs.as_id(), "logs");
+        assert_eq!(Resource::from_id("logs"), Some(Resource::Logs));
+    }
+
+    /// Como `files`, `web` y `diagnostics`, el estado y los registros son
+    /// consentimiento y visibilidad, no una frontera: se pueden decidir pero
+    /// ningún perfil los niega, así que no se prometen como `is_enforceable`.
+    #[test]
+    fn el_estado_y_los_registros_se_deciden_pero_no_son_una_frontera() {
+        for recurso in [Resource::Status, Resource::Logs] {
+            assert!(recurso.decision_has_effect(), "{recurso:?}");
+            assert!(
+                recurso.decision_has_effect_for("/usr/bin/vasak-assistant"),
+                "{recurso:?}"
+            );
+            assert!(!recurso.is_enforceable(), "{recurso:?}");
+        }
+    }
+
+    /// Por el portal no llegan: guardar una decisión contra una identidad del
+    /// portal dejaría un interruptor que no mueve nada.
+    #[test]
+    fn el_estado_y_los_registros_no_tienen_efecto_para_una_identidad_del_portal() {
+        assert!(!Resource::Status.decision_has_effect_for("portal:org.ejemplo.App"));
+        assert!(!Resource::Logs.decision_has_effect_for("portal:org.ejemplo.App"));
+    }
+
+    /// Lince puede pedir `status` y `logs`, y su alcance los declara: sin esas
+    /// entradas el demonio los negaría «sin preguntar» por fuera de alcance.
+    #[test]
+    fn lince_puede_pedir_el_estado_y_los_registros() {
+        let alcance = scope_of("/usr/bin/vasak-assistant").expect("Lince tiene alcance");
+        for id in ["status", "logs"] {
+            assert!(may_request("/usr/bin/vasak-assistant", id), "{id}");
+            assert!(alcance.contains(&id), "{id}");
+        }
+    }
+
+    /// Ningún otro binario **acotado** puede pedir `status` ni `logs`: acotarlos
+    /// impide que otra aplicación con alcance muestre el mismo diálogo.
+    #[test]
+    fn ningun_binario_acotado_salvo_lince_pide_el_estado_ni_los_registros() {
+        let mut otros = 0;
+        for (binary, scope) in SCOPED_BINARIES {
+            if binary != "/usr/bin/vasak-assistant" {
+                otros += 1;
+                for id in ["status", "logs"] {
+                    assert!(!scope.contains(&id), "{binary} {id}");
+                    assert!(!may_request(binary, id), "{binary} {id}");
+                }
+            }
+        }
+        assert!(
+            otros > 0,
+            "hace falta otro binario acotado para el caso negativo"
+        );
+        for id in ["status", "logs"] {
+            assert!(!may_request("/usr/bin/vasak-mail", id));
+            assert!(!may_request("/usr/bin/vasak-file-manager", id));
+            assert!(!may_request("/usr/bin/vasak-settings", id));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2089,6 +2194,8 @@ mod scope_tests {
         assert!(may_request(lince, "files"));
         assert!(may_request(lince, "web"));
         assert!(may_request(lince, "diagnostics"));
+        assert!(may_request(lince, "status"));
+        assert!(may_request(lince, "logs"));
         assert!(!may_request(lince, "account.email"));
         assert!(!may_request(lince, "account.calendar"));
         assert!(!may_request(lince, "account.contacts"));
@@ -2102,7 +2209,9 @@ mod scope_tests {
                     "store.contacts",
                     "files",
                     "web",
-                    "diagnostics"
+                    "diagnostics",
+                    "status",
+                    "logs"
                 ][..]
             )
         );

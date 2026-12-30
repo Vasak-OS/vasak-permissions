@@ -99,6 +99,18 @@ resources:
       It will be able to read your system's health —units that failed and recent
       crashes— to help diagnose problems. It only reads this information; it does
       not change anything.
+  status:
+    title: Let {0} see your system's status?
+    explanation: >-
+      It will be able to read how your computer is doing —CPU and memory use,
+      battery, network and running processes— to answer you. It only reads this
+      information; it does not change anything.
+  logs:
+    title: Let {0} read your system logs?
+    explanation: >-
+      It will be able to read your session and system logs —recent error messages
+      and events— to help diagnose problems. It only reads them; it does not
+      change anything.
 
 blocked:
   camera: "{0} tried to use the camera"

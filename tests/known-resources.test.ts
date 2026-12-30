@@ -76,6 +76,18 @@ describe('los recursos que el diálogo conoce', () => {
 		}
 	});
 
+	test('incluyen el estado y los registros, con sus textos en los dos idiomas', () => {
+		for (const id of ['status', 'logs'] as const) {
+			expect(KNOWN_RESOURCES as readonly string[]).toContain(id);
+			expect(isKnownResource(id)).toBe(true);
+			for (const language of LANGUAGES) {
+				const resource = catalog(language).resources[id];
+				expect(resource?.title, `${language}.yml: ${id}.title`).toContain('{0}');
+				expect(resource?.explanation, `${language}.yml: ${id}.explanation`).toBeString();
+			}
+		}
+	});
+
 	test('incluyen input (control del puntero del teléfono), distinto de input-capture', () => {
 		expect(KNOWN_RESOURCES as readonly string[]).toContain('input');
 		expect(isKnownResource('input')).toBe(true);

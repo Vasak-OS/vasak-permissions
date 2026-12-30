@@ -98,6 +98,18 @@ resources:
       Va a poder leer la salud de tu sistema —unidades que fallaron y crashes
       recientes— para ayudar a diagnosticar problemas. Sólo lee esa información;
       no modifica nada.
+  status:
+    title: ¿Querés que {0} vea el estado del sistema?
+    explanation: >-
+      Va a poder leer cómo está tu equipo —uso de CPU y memoria, batería, red y
+      procesos en ejecución— para responderte. Sólo lee esa información; no
+      modifica nada.
+  logs:
+    title: ¿Querés que {0} lea los registros del sistema?
+    explanation: >-
+      Va a poder leer los registros de tu sesión y del sistema —mensajes de
+      errores y eventos recientes— para ayudar a diagnosticar problemas. Sólo los
+      lee; no modifica nada.
 
 blocked:
   camera: "{0} quiso usar la cámara"
