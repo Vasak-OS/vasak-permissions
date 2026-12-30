@@ -2365,7 +2365,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Re-leer `resolv.conf` por si cambió el resolvedor del sistema
                 // (M2, PR-C), y bajar las IPs de dominio vencidas por TTL (PR-B).
                 firewall::resolver::refrescar(&ctx);
-                firewall::dominio::barrer(&ctx, firewall::dominio::ahora_epoch())
+                firewall::dominio::barrer(&ctx, firewall::dominio::ahora_epoch());
+                // Reintentar las limpiezas M0 que quedaron pendientes (un `unblock`
+                // de BPF que falló de verdad, o una clave huérfana por reciclaje de
+                // pid): sin esto el reintento espera a un cambio de switch o a un
+                // exec posterior del pid (#148 parte 2). Es un camino ACOTADO a las
+                // claves huérfanas ya anotadas, NO un resync completo: no barre
+                // `/proc` ni re-deriva el conjunto deseado, así que no puede bajar el
+                // corte de un proceso ajeno —p.ej. uno que borró su ejecutable en
+                // vivo y dejó de resolver contra la política, que un resync completo
+                // sacaría de `deseados` y descortaría (fail-open, hallazgo de
+                // CodeRabbit en #155)—. Todo bajo el candado del enforcer; el caso
+                // normal es que no haya nada pendiente y el walk sea trivial.
+                if let Ok(mut guard) = ctx.enforcer.lock() {
+                    if let Some(enf) = guard.as_mut() {
+                        if enf.hay_pendientes_m0() {
+                            for e in enf.reintentar_pendientes_m0() {
+                                tracing::error!("Cortafuegos (reintento de pendientes M0): {e}");
+                            }
+                        }
+                    }
+                }
             })
             .await;
         }

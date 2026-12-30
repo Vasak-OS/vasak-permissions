@@ -700,6 +700,34 @@ mod tests {
         assert!(enf.motor().quitados.contains(&clave));
     }
 
+    /// #148: `resincronizar` (lo que llama el barrido periódico) reintenta la
+    /// clave huérfana de un pid que se re-bloqueó bajo otro uid, aunque no haya
+    /// cambiado ningún switch.
+    #[test]
+    fn resincronizar_reintenta_la_clave_huerfana_de_un_pid_reciclado() {
+        let ctx = ctx_con_falso(red_vacia());
+        let pid = 4_000_003;
+        {
+            let mut guard = ctx.enforcer.lock().unwrap();
+            let enf = guard.as_mut().unwrap();
+            enf.bloquear(1000, pid).expect("uid viejo");
+            enf.bloquear(2000, pid).expect("reciclado bajo otro uid");
+            assert!(enf.hay_pendientes_m0());
+        }
+
+        resincronizar(&ctx);
+
+        let guard = ctx.enforcer.lock().unwrap();
+        let enf = guard.as_ref().unwrap();
+        let huerfana = (1000u64 << 32) | u64::from(pid);
+        assert!(
+            enf.motor().quitados.contains(&huerfana),
+            "la clave huérfana tiene que borrarse: {:?}",
+            enf.motor().quitados
+        );
+        assert!(!enf.hay_pendientes_m0());
+    }
+
     /// `barrer_proc` con un `/proc` legible entrega foto (`Some`). El camino `None`
     /// (el `read_dir` falla) no se puede forzar sobre el `/proc` real; lo cubre la
     /// prueba de `resincronizar_con` con una foto que devuelve `None`.

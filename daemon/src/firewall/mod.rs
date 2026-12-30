@@ -424,6 +424,45 @@ pub struct Enforcer<M: MotorBpf = MotorAya> {
     firewall: Firewall<M>,
     /// `pid → uid` de los que tenemos marcados con el kill-switch de M0.
     marcados: HashMap<u32, u32>,
+    /// Las claves M0 `(uid, pid)` cuyo borrado del mapa BPF **falló de verdad** (no
+    /// el ENOENT de clave ausente, que es éxito), o que quedaron **huérfanas** al
+    /// re-bloquearse el pid bajo otro uid. Se reintenta su borrado en cada
+    /// [`Self::reconciliar`] hasta que tenga éxito.
+    ///
+    /// # Por qué una tabla aparte de `marcados`
+    ///
+    /// `marcados` es `pid → uid` (un uid por pid): guarda el **corte deseado** de
+    /// cada pid vivo. Pero una limpieza fallida es una clave de un pid que ya
+    /// debería estar libre, y su identidad es `(uid, pid)` **completa**. Si se
+    /// dejara sólo en `marcados`, un re-bloqueo del mismo pid bajo otro uid
+    /// —`bloquear` sobrescribe `marcados[pid]`— borraría el único rastro del uid
+    /// viejo y su clave BPF quedaría cortando para siempre, sin reintento (#148).
+    /// Guardarla acá, por identidad completa, la hace inmune a ese reciclaje.
+    ///
+    /// Fail-closed: mientras una clave siga acá su pid queda cortado de más (sólo
+    /// niega `connect()` si vuelven a coincidir ese uid y ese pid juntos), nunca de
+    /// menos.
+    limpiezas_pendientes: BTreeSet<(u32, u32)>,
+    /// Las identidades M0 `(uid, pid)` que se quisieron **cortar** pero cuya
+    /// escritura en el mapa BPF **falló** (mapa lleno u otro error duro; el éxito
+    /// deja la marca en `marcados`). Es un corte **deseado** que no se pudo aplicar,
+    /// distinto de una limpieza pendiente —que es una clave a **borrar**—.
+    ///
+    /// # Por qué una tabla aparte de `limpiezas_pendientes`
+    ///
+    /// El reintento periódico tiene que saber en qué sentido reintentar cada
+    /// pendiente: una limpieza se **borra**, un corte fallido se **re-escribe**.
+    /// Mezclarlas obliga a adivinar, y adivinar mal abre la red: tratar un corte
+    /// deseado como limpieza borraría su clave (fail-open); tratar una huérfana como
+    /// corte re-cortaría a un ajeno. Separadas, el reintento de cada tabla va en un
+    /// solo sentido y ninguno puede abrir la red (ver
+    /// [`Self::reintentar_pendientes_m0`]). Además conserva el seguimiento de una
+    /// huérfana previa cuyo re-corte falló, que si no se perdería (#155).
+    ///
+    /// Fail-closed: mientras una identidad siga acá se la re-corta, nunca se la deja
+    /// pasar. [`Self::reconciliar`] la saca —y borra su clave— cuando deja de ser
+    /// deseada.
+    cortes_fallidos: BTreeSet<(u32, u32)>,
     /// Los pids enrolados por una regla de dominio (M2) y las IPs que les tenemos
     /// cortadas ahora mismo en `DOMAIN_BLOCKED`. Es el espejo en userspace del
     /// mapa BPF: hace falta para quitar las entradas al salir el pid (su `/proc`
@@ -453,6 +492,8 @@ impl<M: MotorBpf> Enforcer<M> {
         Self {
             firewall,
             marcados: HashMap::new(),
+            limpiezas_pendientes: BTreeSet::new(),
+            cortes_fallidos: BTreeSet::new(),
             dominio: HashMap::new(),
             resolvedores: HashSet::new(),
             forzar_dns: false,
@@ -466,13 +507,73 @@ impl<M: MotorBpf> Enforcer<M> {
         FORCE_DOH | if self.forzar_dns { FORCE_DNS } else { 0 }
     }
 
-    /// Marca `(uid, pid)` y lo anota como vivo. Idempotente. Fail-closed: si la
-    /// escritura del mapa falla, **no** lo anota —no fingimos que está cortado— y
-    /// devuelve el error.
+    /// Marca `(uid, pid)` y lo anota como vivo. Idempotente. Fail-closed.
+    ///
+    /// Esta identidad pasa a ser un corte **deseado**, así que si estaba anotada
+    /// como limpieza pendiente deja de estarlo ya mismo, antes del `block`: una
+    /// identidad deseada nunca queda en [`Self::limpiezas_pendientes`], de donde el
+    /// reintento acotado borraría su clave (fail-open).
+    ///
+    /// Si la escritura del mapa **falla**, no se finge que está cortado —`marcados`
+    /// no se toca— y se devuelve el error, pero la identidad se anota en
+    /// [`Self::cortes_fallidos`]: es un corte deseado que no se pudo aplicar. Así el
+    /// reintento periódico vuelve a intentar el `block` —nunca la descorta— y, si
+    /// `clave(uid, pid)` ya estaba de una huérfana previa, no se pierde su
+    /// seguimiento (#148/#155). Al tener éxito el `block`, la identidad sale de las
+    /// dos tablas de pendientes: deja de ser un corte fallido, y una anotación de
+    /// limpieza que hubiera quedado está obsoleta.
+    ///
+    /// Si el pid ya estaba marcado con **otro** uid —el kernel lo recicló para un
+    /// proceso de otro usuario—, la clave BPF del uid viejo queda huérfana: este
+    /// `marcados[pid]` la pisa y nadie más la reclamaría. Se anota en
+    /// [`Self::limpiezas_pendientes`] para que [`Self::reconciliar`] reintente su
+    /// borrado (#148).
     pub fn bloquear(&mut self, uid: u32, pid: u32) -> Result<(), String> {
-        self.firewall.block(uid, pid)?;
-        self.marcados.insert(pid, uid);
+        self.limpiezas_pendientes.remove(&(uid, pid));
+        if let Err(e) = self.firewall.block(uid, pid) {
+            self.cortes_fallidos.insert((uid, pid));
+            return Err(e);
+        }
+        self.cortes_fallidos.remove(&(uid, pid));
+        // El corte deseado de este pid pasa a ser `uid`: cualquier corte fallido
+        // suyo bajo OTRO uid quedó obsoleto. Se mueve a borrar, no se re-bloquea,
+        // para no pisar este marcador (fail-open por reciclaje, ver el helper).
+        self.anotar_cortes_obsoletos(pid, Some(uid));
+        if let Some(uid_viejo) = self.marcados.insert(pid, uid) {
+            if uid_viejo != uid {
+                self.limpiezas_pendientes.insert((uid_viejo, pid));
+            }
+        }
         Ok(())
+    }
+
+    /// Mueve a [`Self::limpiezas_pendientes`] —a **borrar**— los cortes fallidos de
+    /// `pid` que ya no son de su identidad **vigente** (`None` = ninguna: el pid
+    /// salió). Ya no son el corte de ese pid, pero su clave BPF puede seguir de una
+    /// huérfana previa, así que se borran, no se descartan (`unblock` trata la clave
+    /// ausente como éxito).
+    ///
+    /// # Por qué no dejarlos en `cortes_fallidos`
+    ///
+    /// Un corte fallido se **re-bloquea** en el reintento periódico. Si el pid se
+    /// recicló para otro proceso y éste ya tiene su corte deseado en `marcados`,
+    /// re-bloquear la identidad **vieja** pisaría `marcados[pid]` y mandaría la clave
+    /// del proceso **nuevo** a `limpiezas_pendientes`, que el próximo barrido
+    /// borraría: la red del proceso nuevo quedaría abierta pese a la política
+    /// (fail-open, hallazgo de CodeRabbit en #155). Al cambiar la identidad de un pid
+    /// —en [`Self::limpiar`] al salir, y tras un `bloquear` exitoso— sus cortes
+    /// fallidos viejos se pasan a borrar.
+    fn anotar_cortes_obsoletos(&mut self, pid: u32, vigente: Option<u32>) {
+        let obsoletos: Vec<(u32, u32)> = self
+            .cortes_fallidos
+            .iter()
+            .copied()
+            .filter(|&(uid, p)| p == pid && Some(uid) != vigente)
+            .collect();
+        for clave_obsoleta in obsoletos {
+            self.cortes_fallidos.remove(&clave_obsoleta);
+            self.limpiezas_pendientes.insert(clave_obsoleta);
+        }
     }
 
     /// Limpieza de **salida** de un pid **que nosotros marcamos**: al recibir su
@@ -491,6 +592,11 @@ impl<M: MotorBpf> Enforcer<M> {
     /// [`Self::desmarcar_kill_switch`]: limpiar las dos capas ahí dejaría al pid
     /// sin su bloqueo de dominio pese a que la regla no cambió (#150).
     pub fn limpiar(&mut self, pid: u32) -> Result<(), String> {
+        // El pid sale: ningún uid es ya su corte deseado, así que sus cortes
+        // fallidos (si los hubiera) quedan obsoletos y se pasan a borrar, para que
+        // un reciclaje posterior del pid no los re-bloquee sobre otro proceso
+        // (fail-open, ver `anotar_cortes_obsoletos`).
+        self.anotar_cortes_obsoletos(pid, None);
         if let Some(dom) = self.dominio.remove(&pid) {
             let pid_key = clave(dom.uid, pid);
             for ip in dom.ips {
@@ -506,16 +612,30 @@ impl<M: MotorBpf> Enforcer<M> {
                 tracing::warn!("Cortafuegos (forzar resolvedor): al limpiar el pid {pid}: {e}");
             }
         }
-        // Sólo sacamos el pid de `marcados` cuando el `unblock` tiene éxito. El
-        // ENOENT de «la clave no estaba» ya lo trata `unblock` como éxito (ver
-        // [`es_clave_ausente`]), así que acá un `Err` es un fallo real del borrado
-        // del mapa BPF: el pid sigue cortado de verdad. Dejarlo marcado —no
-        // quitarlo— hace que un barrido posterior ([`Self::reconciliar`]) lo
-        // reintente, en vez de que el corte quede pegado hasta que el proceso
-        // salga. Fail-closed: ante la duda, el pid queda cortado y marcado.
+        self.bajar_kill_switch_m0(pid)
+    }
+
+    /// Baja la clave M0 `(uid, pid)` del pid marcado y lleva la contabilidad de
+    /// reintentos. Es el núcleo M0 que comparten [`Self::limpiar`] y
+    /// [`Self::desmarcar_kill_switch`].
+    ///
+    /// Sólo saca el pid de `marcados` cuando el `unblock` tiene éxito. El ENOENT de
+    /// «la clave no estaba» ya lo trata `unblock` como éxito (ver
+    /// [`es_clave_ausente`]), así que acá un `Err` es un fallo real del borrado del
+    /// mapa BPF: el pid sigue cortado de verdad. Ante ese fallo deja el pid
+    /// **marcado** —que un barrido posterior ([`Self::reconciliar`]) lo reintente
+    /// como sobrante, #146— y además anota la clave por identidad completa en
+    /// [`Self::limpiezas_pendientes`], para que el reintento sobreviva a que el pid
+    /// se re-bloquee bajo otro uid (#148). Ante éxito la saca de las dos tablas.
+    /// Fail-closed: ante la duda, el pid queda cortado.
+    fn bajar_kill_switch_m0(&mut self, pid: u32) -> Result<(), String> {
         if let Some(&uid) = self.marcados.get(&pid) {
-            self.firewall.unblock(uid, pid)?;
+            if let Err(e) = self.firewall.unblock(uid, pid) {
+                self.limpiezas_pendientes.insert((uid, pid));
+                return Err(e);
+            }
             self.marcados.remove(&pid);
+            self.limpiezas_pendientes.remove(&(uid, pid));
         }
         Ok(())
     }
@@ -530,13 +650,11 @@ impl<M: MotorBpf> Enforcer<M> {
     ///
     /// Conserva el reintento de #146 igual que `limpiar`: si el borrado del mapa
     /// BPF falla de verdad, el pid queda marcado para que el próximo barrido lo
-    /// reintente (fail-closed), en vez de darlo por descortado.
+    /// reintente (fail-closed), en vez de darlo por descortado. El reintento se
+    /// lleva por identidad completa en [`Self::limpiezas_pendientes`] (#148), igual
+    /// que en `limpiar`, vía el núcleo M0 compartido.
     fn desmarcar_kill_switch(&mut self, pid: u32) -> Result<(), String> {
-        if let Some(&uid) = self.marcados.get(&pid) {
-            self.firewall.unblock(uid, pid)?;
-            self.marcados.remove(&pid);
-        }
-        Ok(())
+        self.bajar_kill_switch_m0(pid)
     }
 
     /// Lleva el bloqueo por dominio de un pid al día. `tiene_reglas` dice si su
@@ -791,6 +909,16 @@ impl<M: MotorBpf> Enforcer<M> {
                 if let Err(e) = self.bloquear(uid, pid) {
                     errores.push(e);
                 }
+            } else {
+                // Ya está marcado por esta misma identidad: el corte deseado está en
+                // pie. Si quedó una limpieza pendiente de esta identidad —su
+                // `unblock` falló de verdad y después el usuario volvió a cortar el
+                // mismo pid/uid—, está obsoleta: la clave está presente a propósito.
+                // Se saca acá (como lo hace `bloquear` cuando sí re-bloquea), para
+                // que no quede reintentándose sin fin un barrido que ya no hace falta
+                // (#148). Fail-closed: la clave sigue cortando; sólo se deja de
+                // reintentar su borrado.
+                self.limpiezas_pendientes.remove(&(uid, pid));
             }
         }
         // Candidatos a limpiar: los pids con corte total M0 (`marcados`) y también
@@ -834,6 +962,144 @@ impl<M: MotorBpf> Enforcer<M> {
                 errores.push(e);
             }
         }
+
+        // Reintentar las limpiezas M0 pendientes: claves `(uid, pid)` cuyo borrado
+        // falló de verdad, o que quedaron huérfanas al re-bloquearse el pid bajo
+        // otro uid (#148). El loop de sobrantes de arriba sólo alcanza las que
+        // `marcados` todavía apunta por su identidad actual; éstas son las que ese
+        // loop no puede reclamar.
+        let pendientes: Vec<(u32, u32)> = self.limpiezas_pendientes.iter().copied().collect();
+        for (uid, pid) in pendientes {
+            // Si `marcados` todavía apunta a esta misma identidad, el loop de
+            // sobrantes ya la reintentó vía `limpiar`/`desmarcar_kill_switch` (que
+            // la sacan de pendientes al tener éxito): no la tocamos de nuevo acá,
+            // para no reintentar dos veces ni duplicar el error.
+            if self.marcados.get(&pid) == Some(&uid) {
+                continue;
+            }
+            // Una identidad DESEADA nunca llega acá: `bloquear` la saca de pendientes
+            // apenas se intenta cortarla —éxito o fallo del mapa— (ver `bloquear`), y
+            // el loop de deseados de arriba la drena también cuando ya estaba marcada.
+            // Así, si sigue en pendientes y `marcados` no la reclama, es una huérfana
+            // de verdad: su pid está libre o re-bloqueado bajo otro uid. Reintentamos
+            // borrar su clave BPF por identidad completa. Al tener éxito (ENOENT
+            // incluido) se saca; si falla, se deja para el próximo barrido
+            // (fail-closed).
+            match self.firewall.unblock(uid, pid) {
+                Ok(()) => {
+                    self.limpiezas_pendientes.remove(&(uid, pid));
+                }
+                Err(e) => errores.push(e),
+            }
+        }
+
+        // Cortes deseados cuyo `block` falló (#148/#155). El loop de deseados de
+        // arriba ya reintentó el `block` de los que SIGUEN deseados (vía `bloquear`,
+        // que los saca de `cortes_fallidos` al tener éxito). Los que quedan y ya no
+        // son deseados son identidades que dejaron de ser el corte de su pid: si
+        // `clave(uid, pid)` quedó de una huérfana previa, se borra. Fail-closed: al
+        // tener éxito se saca, si falla se deja para el próximo barrido.
+        let fallidos: Vec<(u32, u32)> = self.cortes_fallidos.iter().copied().collect();
+        for (uid, pid) in fallidos {
+            if deseados.get(&pid) == Some(&uid) {
+                continue;
+            }
+            match self.firewall.unblock(uid, pid) {
+                Ok(()) => {
+                    self.cortes_fallidos.remove(&(uid, pid));
+                }
+                Err(e) => errores.push(e),
+            }
+        }
+        errores
+    }
+
+    /// Si hay trabajo M0 pendiente de reintento: limpiezas por **borrar**
+    /// ([`Self::limpiezas_pendientes`]) o cortes deseados cuyo `block` **falló**
+    /// ([`Self::cortes_fallidos`]). El barrido periódico la consulta para reintentar
+    /// sólo cuando hace falta (#148).
+    pub fn hay_pendientes_m0(&self) -> bool {
+        !self.limpiezas_pendientes.is_empty() || !self.cortes_fallidos.is_empty()
+    }
+
+    /// Reintenta **sólo** el trabajo M0 pendiente —sin reconstruir el conjunto
+    /// deseado ni barrer `/proc`—: borra las limpiezas pendientes y re-aplica los
+    /// cortes deseados cuyo `block` había fallado. Es el camino que corre el barrido
+    /// periódico (#148 parte 2).
+    ///
+    /// # Por qué un camino acotado y no `resincronizar`
+    ///
+    /// Un `resincronizar` completo saca una foto de `/proc`, re-deriva `deseados`
+    /// contra la política y llama a [`Self::reconciliar`], que **limpia los
+    /// sobrantes**. Un proceso M0 cortado que borra su propio ejecutable mientras
+    /// corre deja `/proc/PID/exe` con el sufijo ` (deleted)`; su identidad deja de
+    /// resolver contra la política, se cae de `deseados` y el reconcile le bajaría el
+    /// corte vivo (fail-open). Eso ya pasa en un resync disparado por el usuario,
+    /// pero disparar un resync completo desde el loop periódico por una pendiente
+    /// **cualquiera** lo volvería alcanzable sin cambio de política (hallazgo de
+    /// CodeRabbit en #155). Por eso el reintento periódico toca **únicamente** las
+    /// identidades ya anotadas: nunca mira otros pids, así que no puede descortar a
+    /// un proceso ajeno.
+    ///
+    /// # Dos tablas, dos sentidos, ninguno puede abrir la red
+    ///
+    /// - [`Self::limpiezas_pendientes`] son claves a **borrar** (huérfanas o
+    ///   `unblock` fallido). Una identidad deseada nunca está acá —`bloquear` la
+    ///   saca al intentar cortarla, éxito o fallo del mapa—, así que borrarlas no
+    ///   descorta nada vivo. Una cuya identidad `marcados` todavía reclama es una
+    ///   limpieza de salida cuyo `unblock` había fallado (#146): se reintenta por
+    ///   [`Self::bajar_kill_switch_m0`], que borra la clave y el marcador al tener
+    ///   éxito y la deja anotada si vuelve a fallar —el corte baja recién cuando el
+    ///   mapa lo acepta, en vez de esperar al próximo `reconciliar`—.
+    /// - [`Self::cortes_fallidos`] son cortes **deseados** que el mapa no aceptó: se
+    ///   re-`bloquea`n. Un `block` sólo **agrega** un DENY, nunca lo quita, así que
+    ///   este reintento no puede abrir la red de nadie. Si al re-bloquear la
+    ///   identidad ya está marcada por ese mismo uid, la anotación quedó obsoleta y
+    ///   se saca. Una identidad que dejó de ser deseada se re-cortaría acá de más
+    ///   (fail-closed) hasta que el `resincronizar` dirigido por evento la limpie
+    ///   —tiene `deseados`—; en la práctica sólo quedan así los pids ya muertos, y
+    ///   re-cortar un pid muerto no corta nada.
+    ///
+    /// Devuelve los errores sin cortar, como [`Self::reconciliar`].
+    pub fn reintentar_pendientes_m0(&mut self) -> Vec<String> {
+        let mut errores = Vec::new();
+        let pendientes: Vec<(u32, u32)> = self.limpiezas_pendientes.iter().copied().collect();
+        for (uid, pid) in pendientes {
+            if self.marcados.get(&pid) == Some(&uid) {
+                // Es una limpieza de salida cuyo `unblock` falló de verdad y que
+                // conserva su marcador (#146): se reintenta el borrado por el núcleo
+                // M0 compartido, que saca clave y marcador al tener éxito y la deja
+                // anotada si vuelve a fallar. Dejarla caer acá sin reintentar
+                // mantendría el corte vivo hasta el próximo `reconciliar` (#148).
+                if let Err(e) = self.bajar_kill_switch_m0(pid) {
+                    errores.push(e);
+                }
+                continue;
+            }
+            match self.firewall.unblock(uid, pid) {
+                Ok(()) => {
+                    self.limpiezas_pendientes.remove(&(uid, pid));
+                }
+                Err(e) => errores.push(e),
+            }
+        }
+        let fallidos: Vec<(u32, u32)> = self.cortes_fallidos.iter().copied().collect();
+        for (uid, pid) in fallidos {
+            // Re-bloquear una identidad de este mismo pid pudo mover a
+            // `limpiezas_pendientes` sus cortes fallidos obsoletos (ver
+            // `anotar_cortes_obsoletos`): si ya no está acá, se procesa en su tabla,
+            // no se re-bloquea desde el snapshot viejo.
+            if !self.cortes_fallidos.contains(&(uid, pid)) {
+                continue;
+            }
+            if self.marcados.get(&pid) == Some(&uid) {
+                self.cortes_fallidos.remove(&(uid, pid));
+                continue;
+            }
+            if let Err(e) = self.bloquear(uid, pid) {
+                errores.push(e);
+            }
+        }
         errores
     }
 
@@ -841,6 +1107,18 @@ impl<M: MotorBpf> Enforcer<M> {
     #[cfg(test)]
     pub fn marcados(&self) -> usize {
         self.marcados.len()
+    }
+
+    /// Cuántas limpiezas M0 quedan pendientes de reintento. Para las pruebas.
+    #[cfg(test)]
+    pub fn limpiezas_pendientes(&self) -> usize {
+        self.limpiezas_pendientes.len()
+    }
+
+    /// Cuántos cortes M0 deseados quedan con el `block` fallido. Para las pruebas.
+    #[cfg(test)]
+    pub fn cortes_fallidos(&self) -> usize {
+        self.cortes_fallidos.len()
     }
 }
 
@@ -1651,6 +1929,446 @@ mod tests {
         e.bloquear(1000, 42).expect("marcar");
         e.limpiar(42).expect("clave ausente es éxito");
         assert_eq!(e.marcados(), 0);
+    }
+
+    /// #148: una limpieza que falla de verdad deja la clave pendiente; si el pid
+    /// se recicla bajo otro uid y se re-bloquea, `marcados` pierde el uid viejo
+    /// pero la clave huérfana sigue en `limpiezas_pendientes` y el barrido la
+    /// borra por identidad completa.
+    #[test]
+    fn la_clave_huerfana_por_reciclaje_tras_una_limpieza_fallida_se_borra_en_el_barrido() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar con el uid viejo");
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
+        assert!(!errores.is_empty(), "la limpieza falla de verdad");
+        assert_eq!(e.limpiezas_pendientes(), 1);
+
+        // El pid vuelve reciclado bajo otro uid; el motor ya no falla.
+        let mut deseados = HashMap::new();
+        deseados.insert(42u32, 2000u32);
+        let errores = e.reconciliar(&deseados, &HashSet::new());
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.firewall.motor.quitados.contains(&clave(1000, 42)),
+            "la clave huérfana del uid viejo tiene que borrarse: {:?}",
+            e.firewall.motor.quitados
+        );
+        assert_eq!(e.limpiezas_pendientes(), 0);
+        assert_eq!(e.marcados(), 1, "el pid sigue cortado bajo el uid nuevo");
+    }
+
+    /// #148: pisar un pid marcado con otro uid (salida perdida) deja huérfana la
+    /// clave vieja: `bloquear` la anota para reintentar su borrado.
+    #[test]
+    fn bloquear_un_pid_marcado_bajo_otro_uid_anota_la_clave_huerfana() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.bloquear(1000, 42).expect("primero");
+        assert_eq!(e.limpiezas_pendientes(), 0);
+        e.bloquear(2000, 42).expect("reciclado bajo otro uid");
+        assert_eq!(e.limpiezas_pendientes(), 1);
+        assert_eq!(e.marcados(), 1);
+    }
+
+    /// Re-bloquear a propósito la misma identidad que estaba pendiente de limpiar
+    /// la saca de pendientes: ahora está cortada porque se pidió.
+    #[test]
+    fn rebloquear_la_misma_identidad_la_saca_de_pendientes() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+        assert!(e.limpiar(42).is_err());
+        assert_eq!(e.limpiezas_pendientes(), 1);
+
+        e.bloquear(1000, 42).expect("re-bloqueo a propósito");
+        assert_eq!(e.limpiezas_pendientes(), 0);
+    }
+
+    /// El loop de sobrantes ya reintenta la identidad que `marcados` todavía
+    /// apunta; si esa limpieza falla, el loop de pendientes no la reintenta en el
+    /// mismo barrido (sería un segundo intento y un error duplicado): queda para
+    /// el próximo, y sólo entonces se borra, una sola vez.
+    #[test]
+    fn el_barrido_no_reintenta_en_la_misma_vuelta_una_identidad_marcada_y_pendiente() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
+        assert_eq!(errores.len(), 1, "un solo error, sin duplicar: {errores:?}");
+        assert!(
+            e.firewall.motor.quitados.is_empty(),
+            "no hay segundo intento en la misma vuelta: {:?}",
+            e.firewall.motor.quitados
+        );
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (1, 1));
+
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(
+            e.firewall.motor.quitados,
+            vec![clave(1000, 42)],
+            "una sola baja de esa clave"
+        );
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (0, 0));
+    }
+
+    /// #148: si un pid quedó marcado y pendiente (su `unblock` falló de verdad) y
+    /// después vuelve a ser deseado con la misma identidad, la pendiente está
+    /// obsoleta: la clave se corta a propósito. Tiene que drenarse, o el barrido
+    /// periódico reescanearía `/proc` sin fin mientras el pid viva.
+    #[test]
+    fn una_identidad_pendiente_que_vuelve_a_ser_deseada_deja_de_estar_pendiente() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
+        assert!(!errores.is_empty(), "la limpieza falla de verdad");
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (1, 1));
+
+        let mut deseados = HashMap::new();
+        deseados.insert(42u32, 1000u32);
+        let vivos: HashSet<u32> = std::iter::once(42).collect();
+        let errores = e.reconciliar(&deseados, &vivos);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.limpiezas_pendientes(), 0);
+        assert!(!e.hay_pendientes_m0());
+        assert_eq!(e.marcados(), 1, "el corte sigue en pie");
+        assert!(e.firewall.motor.quitados.is_empty());
+    }
+
+    /// #148: una identidad que vuelve a ser deseada deja de estar pendiente ANTES
+    /// del `block`. Si el `block` falla, la clave sigue presente pero ya es la
+    /// deseada: el reintento acotado no puede borrarla (sería un fail-open hasta el
+    /// próximo evento).
+    #[test]
+    fn el_reintento_periodico_no_descorta_una_identidad_redeseada_tras_un_block_fallido() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.bloquear(1000, 42).expect("uid viejo");
+        e.bloquear(2000, 42).expect("reciclado bajo otro uid");
+        e.limpiar(42).expect("limpia el uid nuevo");
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (0, 1));
+
+        // (1000,42) vuelve a ser deseada, pero el block falla.
+        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+        assert!(e.bloquear(1000, 42).is_err());
+        assert_eq!(
+            e.limpiezas_pendientes(),
+            0,
+            "la identidad deseada no queda pendiente"
+        );
+
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            !e.firewall.motor.quitados.contains(&clave(1000, 42)),
+            "la clave deseada se preserva: {:?}",
+            e.firewall.motor.quitados
+        );
+    }
+
+    /// El reintento acotado borra la huérfana sin tocar el corte vivo.
+    #[test]
+    fn reintentar_pendientes_m0_borra_la_huerfana_y_no_toca_el_corte_vivo() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.bloquear(1000, 42).expect("uid viejo");
+        e.bloquear(2000, 42).expect("reciclado bajo otro uid");
+
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert!(!e.firewall.motor.quitados.contains(&clave(2000, 42)));
+        assert_eq!(e.marcados(), 1);
+        assert_eq!(e.limpiezas_pendientes(), 0);
+    }
+
+    /// Una limpieza de salida cuyo `unblock` falló conserva su marcador (#146): el
+    /// pid ya salió, no es un corte deseado, así que el reintento periódico
+    /// **reintenta el borrado** (#148) en vez de descartar la anotación.
+    #[test]
+    fn el_reintento_periodico_reintenta_el_borrado_de_una_limpieza_de_salida_fallida() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+        assert!(e.limpiar(42).is_err());
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (1, 1));
+
+        e.firewall.motor.falla_al_quitar = None;
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.firewall.motor.quitados.contains(&clave(1000, 42)),
+            "el reintento borra la clave: {:?}",
+            e.firewall.motor.quitados
+        );
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (0, 0));
+    }
+
+    /// Fail-open por reciclaje de pid: un corte fallido viejo no debe re-bloquearse
+    /// (pisando el marcador) sobre el proceso nuevo que heredó el pid, porque la
+    /// limpieza que eso encola descortaría al proceso vivo.
+    #[test]
+    fn un_corte_fallido_viejo_no_descorta_un_proceso_vivo_tras_reciclar_el_pid() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+        assert!(e.bloquear(1000, 42).is_err());
+        assert_eq!(e.cortes_fallidos(), 1);
+        e.limpiar(42).expect("el proceso sale");
+        e.bloquear(2000, 42).expect("pid reciclado bajo otro uid");
+        assert_eq!(e.marcados(), 1);
+
+        for _ in 0..2 {
+            let errores = e.reintentar_pendientes_m0();
+            assert!(errores.is_empty(), "{errores:?}");
+        }
+        assert!(
+            !e.firewall.motor.quitados.contains(&clave(2000, 42)),
+            "el corte vivo jamás se descorta: {:?}",
+            e.firewall.motor.quitados
+        );
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+        assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 0));
+    }
+
+    /// Un corte fallido de un pid que ya salió no se re-bloquea (cortaría al
+    /// próximo dueño del pid): se borra su clave posible.
+    #[test]
+    fn un_corte_fallido_de_un_pid_que_salio_no_se_rebloquea_sino_se_borra() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+        assert!(e.bloquear(1000, 42).is_err());
+        e.limpiar(42).expect("el proceso sale");
+
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.firewall.motor.insertados.is_empty(),
+            "no se re-bloquea un pid que salió: {:?}",
+            e.firewall.motor.insertados
+        );
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert_eq!(
+            (e.marcados(), e.cortes_fallidos(), e.limpiezas_pendientes()),
+            (0, 0, 0)
+        );
+    }
+
+    /// Igual, pero el evento de salida se perdió: no hay `limpiar`; lo cubre el
+    /// `bloquear` exitoso del uid nuevo.
+    #[test]
+    fn un_corte_fallido_viejo_no_descorta_al_vivo_aunque_se_pierda_la_salida() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+        assert!(e.bloquear(1000, 42).is_err());
+        e.bloquear(2000, 42).expect("pid reciclado bajo otro uid");
+
+        for _ in 0..2 {
+            let errores = e.reintentar_pendientes_m0();
+            assert!(errores.is_empty(), "{errores:?}");
+        }
+        assert!(
+            !e.firewall.motor.quitados.contains(&clave(2000, 42)),
+            "el corte vivo jamás se descorta: {:?}",
+            e.firewall.motor.quitados
+        );
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+        assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 0));
+    }
+
+    /// Dos cortes fallidos del mismo pid bajo uids distintos: al re-bloquear uno,
+    /// el otro pasa a borrar y no se re-bloquea desde el snapshot viejo.
+    #[test]
+    fn al_rebloquear_un_corte_fallido_no_se_rebloquea_el_otro_del_mismo_pid() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+        assert!(e.bloquear(1000, 42).is_err());
+        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+        assert!(e.bloquear(3000, 42).is_err());
+        assert_eq!(e.cortes_fallidos(), 2);
+
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(
+            e.firewall.motor.insertados.len(),
+            1,
+            "sólo se re-bloquea una identidad: {:?}",
+            e.firewall.motor.insertados
+        );
+        assert_eq!(e.marcados(), 1);
+        assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 1));
+        let vivo = *e.marcados.get(&42).unwrap();
+
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(!e.firewall.motor.quitados.contains(&clave(vivo, 42)));
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (1, 0));
+    }
+
+    /// `hay_pendientes_m0` refleja el estado: falso al inicio, verdadero
+    /// tras una limpieza fallida y falso tras el reintento exitoso.
+    #[test]
+    fn hay_pendientes_m0_sigue_el_ciclo_de_fallo_y_reintento() {
+        let motor = MotorFalso {
+            falla_al_quitar: Some(error_borrado_real()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+        assert!(!e.hay_pendientes_m0());
+        e.bloquear(1000, 42).expect("marcar");
+        assert!(!e.hay_pendientes_m0());
+        assert!(e.limpiar(42).is_err());
+        assert!(e.hay_pendientes_m0());
+        e.limpiar(42).expect("el reintento tiene éxito");
+        assert!(!e.hay_pendientes_m0());
+    }
+
+    /// #155: un `block` duro fallido sobre una identidad re-deseada no pierde el
+    /// seguimiento (queda en `cortes_fallidos`) ni abre la red (no se borra su
+    /// clave). Con el mapa sano, el reintento la re-bloquea.
+    #[test]
+    fn un_block_fallido_sobre_una_redeseada_se_sigue_y_el_reintento_la_recorta() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.bloquear(1000, 42).expect("uid viejo");
+        e.bloquear(2000, 42).expect("reciclado bajo otro uid");
+        e.limpiar(42).expect("limpia el uid nuevo");
+        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (0, 1));
+
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(1000, 42).is_err());
+        assert_eq!(e.cortes_fallidos(), 1, "el corte fallido no se pierde");
+        assert_eq!(e.limpiezas_pendientes(), 0);
+        assert_eq!(e.marcados(), 0, "no se finge un corte que no está");
+        assert!(e.hay_pendientes_m0());
+        assert!(
+            !e.firewall.motor.quitados.contains(&clave(1000, 42)),
+            "no se descorta: {:?}",
+            e.firewall.motor.quitados
+        );
+
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "re-bloqueada");
+        assert_eq!(e.cortes_fallidos(), 0);
+        assert!(!e.hay_pendientes_m0());
+        assert!(
+            !e.firewall.motor.quitados.contains(&clave(1000, 42)),
+            "el reintento nunca descorta un corte deseado: {:?}",
+            e.firewall.motor.quitados
+        );
+        assert!(e
+            .firewall
+            .motor
+            .insertados
+            .contains(&(clave(1000, 42), DENY)));
+    }
+
+    /// Si el reintento vuelve a fallar, el corte sigue anotado (fail-closed).
+    #[test]
+    fn si_el_reintento_del_corte_fallido_vuelve_a_fallar_sigue_anotado() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(1000, 42).is_err());
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        let errores = e.reintentar_pendientes_m0();
+        assert_eq!(errores.len(), 1, "{errores:?}");
+        assert_eq!((e.cortes_fallidos(), e.marcados()), (1, 0));
+        assert!(e.hay_pendientes_m0());
+        assert!(e.firewall.motor.quitados.is_empty());
+    }
+
+    /// #155: `reconciliar` re-bloquea un corte fallido que sigue deseado, sin
+    /// descortarlo.
+    #[test]
+    fn reconciliar_recorta_un_corte_fallido_que_sigue_deseado_sin_descortarlo() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(1000, 42).is_err());
+        assert_eq!(e.cortes_fallidos(), 1);
+
+        let mut deseados = HashMap::new();
+        deseados.insert(42u32, 1000u32);
+        let vivos: HashSet<u32> = std::iter::once(42).collect();
+        let errores = e.reconciliar(&deseados, &vivos);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!((e.marcados(), e.cortes_fallidos()), (1, 0));
+        assert!(e.firewall.motor.quitados.is_empty(), "no se descortó");
+    }
+
+    /// #155: si el pid ya no es deseado, `reconciliar` borra la clave que pudo
+    /// quedar de una huérfana previa y suelta el seguimiento.
+    #[test]
+    fn reconciliar_borra_la_clave_de_un_corte_fallido_que_ya_no_es_deseado() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(1000, 42).is_err());
+        assert_eq!(e.cortes_fallidos(), 1);
+
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert_eq!(e.cortes_fallidos(), 0);
+        assert!(!e.hay_pendientes_m0());
+    }
+
+    /// Mismo pid, ahora deseado bajo OTRO uid: se corta el nuevo y se borra la
+    /// clave del viejo, sin tocar la del nuevo.
+    #[test]
+    fn reconciliar_con_el_pid_deseado_bajo_otro_uid_borra_solo_la_clave_del_corte_fallido() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(1000, 42).is_err());
+
+        let mut deseados = HashMap::new();
+        deseados.insert(42u32, 2000u32);
+        let vivos: HashSet<u32> = std::iter::once(42).collect();
+        let errores = e.reconciliar(&deseados, &vivos);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!((e.marcados(), e.cortes_fallidos()), (1, 0));
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert!(!e.firewall.motor.quitados.contains(&clave(2000, 42)));
+        assert!(e
+            .firewall
+            .motor
+            .insertados
+            .contains(&(clave(2000, 42), DENY)));
+    }
+
+    /// Un `block` duro fallido sobre una identidad que ya no es la deseada del pid
+    /// (el pid sigue marcado bajo otro uid) se reconcilia: se borran ambas claves
+    /// sobrantes y no queda nada anotado.
+    #[test]
+    fn reconciliar_tras_un_block_fallido_sobre_una_huerfana_limpia_las_dos_claves() {
+        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+        e.bloquear(1000, 42).expect("marcar");
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(2000, 42).is_err());
+        assert_eq!((e.marcados(), e.cortes_fallidos()), (1, 1));
+
+        let errores = e.reconciliar(&HashMap::new(), &HashSet::new());
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(e.firewall.motor.quitados.contains(&clave(1000, 42)));
+        assert!(e.firewall.motor.quitados.contains(&clave(2000, 42)));
+        assert_eq!(
+            (e.marcados(), e.cortes_fallidos(), e.limpiezas_pendientes()),
+            (0, 0, 0)
+        );
     }
 
     // ── Enforcer: bloqueo por dominio (M2) ────────────────────────────────────
