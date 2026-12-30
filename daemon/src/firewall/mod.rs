@@ -401,6 +401,31 @@ fn ip_texto(ip: &[u8; 16]) -> String {
     }
 }
 
+/// La identidad del proceso **en el momento en que se lo marcó** con el M0: su
+/// ejecutable y su *starttime*. La guarda del barrido la usa para decidir si un pid
+/// marcado y vivo **sigue** siendo el mismo proceso cortado, sin confiar en lo que
+/// `/proc/PID` reporta ahora (que puede mentir).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdentidadMarcada {
+    /// El `/proc/PID/exe` canónico con que se marcó. El barrido lo consulta contra la
+    /// política en vez de re-leer el exe actual —que miente: un ejecutable borrado en
+    /// vivo deja el sufijo ` (deleted)`, uno renombrado apunta a otra ruta, y un líder
+    /// multihilo zombie no tiene exe legible— y así no baja el M0 de un proceso vivo
+    /// que debía seguir cortado sólo porque su exe dejó de resolver (#154).
+    exe: String,
+    /// El *starttime* del proceso: el campo 22 de `/proc/PID/stat`, en ticks desde el
+    /// arranque del sistema. Es constante durante toda la vida del proceso y **único
+    /// por encarnación**: dos procesos distintos que reusan el mismo pid tienen
+    /// starttimes distintos. La guarda exige que el starttime vivo coincida con éste
+    /// antes de conservar el corte: si el kernel recicló el pid para otro proceso (con
+    /// un Exit perdido en el medio), el starttime vivo difiere y el corte **no** se
+    /// conserva, de modo que el barrido vuelve a su auto-curado y no deja a un proceso
+    /// inocente sin red (#154 F2). Un `exec` **conserva** el starttime (es la misma
+    /// tarea), así que éste no distingue un `exec` perdido hacia un binario no cortado:
+    /// ese es un límite conocido, documentado en la guarda.
+    arranque: u64,
+}
+
 /// El cortafuegos más la contabilidad de **qué pids tenemos marcados**, con qué
 /// uid. Es la capa que la política maneja; `Firewall` es sólo el mapa.
 ///
@@ -424,6 +449,12 @@ pub struct Enforcer<M: MotorBpf = MotorAya> {
     firewall: Firewall<M>,
     /// `pid → uid` de los que tenemos marcados con el kill-switch de M0.
     marcados: HashMap<u32, u32>,
+    /// `pid → identidad con que se lo marcó` ([`IdentidadMarcada`]: exe + starttime),
+    /// espejo de `marcados` por clave. Es lo que la guarda del barrido consulta para
+    /// decidir si un pid marcado y vivo **sigue** cortado sin confiar en lo que
+    /// `/proc/PID` reporta ahora. Se mantiene en lockstep con `marcados`: lo escribe
+    /// [`Self::bloquear_exe`] y lo borra [`Self::bajar_kill_switch_m0`].
+    marcados_ident: HashMap<u32, IdentidadMarcada>,
     /// Las claves M0 `(uid, pid)` cuyo borrado del mapa BPF **falló de verdad** (no
     /// el ENOENT de clave ausente, que es éxito), o que quedaron **huérfanas** al
     /// re-bloquearse el pid bajo otro uid. Se reintenta su borrado en cada
@@ -492,6 +523,7 @@ impl<M: MotorBpf> Enforcer<M> {
         Self {
             firewall,
             marcados: HashMap::new(),
+            marcados_ident: HashMap::new(),
             limpiezas_pendientes: BTreeSet::new(),
             cortes_fallidos: BTreeSet::new(),
             dominio: HashMap::new(),
@@ -528,7 +560,38 @@ impl<M: MotorBpf> Enforcer<M> {
     /// `marcados[pid]` la pisa y nadie más la reclamaría. Se anota en
     /// [`Self::limpiezas_pendientes`] para que [`Self::reconciliar`] reintente su
     /// borrado (#148).
+    ///
+    /// Atajo que marca con identidad **desconocida** (exe `""`, arranque `0`): lo usan
+    /// las pruebas y los caminos que no tienen la identidad a mano —el reintento
+    /// periódico [`Self::reintentar_pendientes_m0`]—. Una identidad vacía no valida
+    /// contra la política ni contra ningún starttime vivo, así que la guarda de
+    /// conservación de #154 nunca la toma: ese pid se re-clasifica por su exe real en
+    /// el próximo barrido que lo vea deseado (que además refresca su identidad). El
+    /// barrido de producción enrola con [`Self::bloquear_exe`], que anota la identidad
+    /// real para poder decidir después si el pid **sigue** cortado (#154).
+    ///
+    /// Sobrescribe la identidad anotada con el placeholder vacío: su único llamador de
+    /// producción, [`Self::reintentar_pendientes_m0`], sólo lo invoca sobre un pid que
+    /// **no** está marcado (`!marcados.contains_key(pid)`), de modo que no hay una
+    /// identidad buena que pisar. Las pruebas que marcan directo con él aceptan esa
+    /// identidad vacía a propósito.
     pub fn bloquear(&mut self, uid: u32, pid: u32) -> Result<(), String> {
+        self.bloquear_exe(uid, pid, "", 0)
+    }
+
+    /// Igual que [`Self::bloquear`], pero anota la identidad (`exe` + `arranque`, el
+    /// starttime) con que se marca el pid en [`Self::marcados_ident`], para que el
+    /// barrido pueda juzgar si su programa sigue cortado aunque su `/proc/PID/exe`
+    /// actual sea ilegible, esté borrado o renombrado, y detectar un reciclaje del pid
+    /// por el starttime (#154). La identidad se anota sólo si el `block` tiene éxito,
+    /// en lockstep con `marcados`.
+    pub(crate) fn bloquear_exe(
+        &mut self,
+        uid: u32,
+        pid: u32,
+        exe: &str,
+        arranque: u64,
+    ) -> Result<(), String> {
         self.limpiezas_pendientes.remove(&(uid, pid));
         if let Err(e) = self.firewall.block(uid, pid) {
             self.cortes_fallidos.insert((uid, pid));
@@ -539,6 +602,13 @@ impl<M: MotorBpf> Enforcer<M> {
         // suyo bajo OTRO uid quedó obsoleto. Se mueve a borrar, no se re-bloquea,
         // para no pisar este marcador (fail-open por reciclaje, ver el helper).
         self.anotar_cortes_obsoletos(pid, Some(uid));
+        self.marcados_ident.insert(
+            pid,
+            IdentidadMarcada {
+                exe: exe.to_owned(),
+                arranque,
+            },
+        );
         if let Some(uid_viejo) = self.marcados.insert(pid, uid) {
             if uid_viejo != uid {
                 self.limpiezas_pendientes.insert((uid_viejo, pid));
@@ -635,6 +705,7 @@ impl<M: MotorBpf> Enforcer<M> {
                 return Err(e);
             }
             self.marcados.remove(&pid);
+            self.marcados_ident.remove(&pid);
             self.limpiezas_pendientes.remove(&(uid, pid));
         }
         Ok(())
@@ -894,8 +965,70 @@ impl<M: MotorBpf> Enforcer<M> {
         deseados: &HashMap<u32, u32>,
         vivos: &HashSet<u32>,
     ) -> Vec<String> {
+        // Camino sin identidad anotada ni política para re-consultar (pruebas y
+        // llamadores que no recuerdan el ejecutable de cada pid): `sigue_cortado`
+        // responde `false`, así que la guarda de conservación de #154 nunca se activa
+        // y el comportamiento es el de antes —un sobrante marcado siempre baja su
+        // corte—. El barrido de producción usa [`Self::reconciliar_con`] con la
+        // identidad de la foto y la política viva.
+        let deseados: HashMap<u32, (u32, String, u64)> = deseados
+            .iter()
+            .map(|(&pid, &uid)| (pid, (uid, String::new(), 0)))
+            .collect();
+        // El camino de pruebas confía en la foto: un pid está «vivo» si la foto lo
+        // trae en `vivos`, o si es un deseado (en la foto se lo vio vivo y cortado).
+        // Así el loop de deseados marca sin gatear por liveness —como antes de #152—
+        // y el de sobrantes usa `vivos`, reproduciendo el comportamiento anterior. El
+        // `arranque_de` da `None` (sin starttime vivo): la guarda nunca llega a la
+        // comprobación de reciclaje porque `sigue_cortado` ya la corta. El barrido de
+        // producción pasa un `vive` y un `arranque_de` que consultan `/proc` fresco.
+        let vive = |pid: u32| vivos.contains(&pid) || deseados.contains_key(&pid);
+        self.reconciliar_con(&deseados, vive, |_| None, |_, _| false)
+    }
+
+    /// Igual que [`Self::reconciliar`], pero cada entrada de `deseados` trae el
+    /// **ejecutable** con que se marca el pid, y recibe `sigue_cortado`, que dice si
+    /// un `(uid, exe)` sigue cortado por la política **ahora mismo**. Con eso, un pid
+    /// marcado y **vivo** cuyo exe anotado sigue cortado **conserva** su corte total
+    /// (y su dominio) aunque su `/proc/PID/exe` actual sea ilegible (zombie), esté
+    /// borrado (` (deleted)`) o renombrado: no poder re-clasificar el exe actual no
+    /// prueba que la política lo soltó, y bajarle el M0 ahí sería un fail-open
+    /// (#154). Si el exe anotado **ya no** está cortado (el usuario apagó el switch
+    /// del programa), cae al camino normal y el corte baja.
+    ///
+    /// La liveness no viene de la foto sino de `vive`, que el barrido de producción
+    /// resuelve **fresco** (existencia de `/proc/PID`) bajo el candado del enforcer.
+    /// Como durante el reconcile ningún handler interleava (el candado ya está
+    /// tomado) pero `self.marcados` sí refleja lo que los handlers aplicaron, releer
+    /// la liveness por pid cierra la carrera entre la foto del barrido y los eventos
+    /// de proceso: un pid que salió tras la foto no se re-marca (clave colgada), y uno
+    /// que un handler marcó tras la foto no se descorta (#152). Las pruebas pasan un
+    /// `vive` que confía en la foto, reproduciendo el comportamiento anterior.
+    ///
+    /// `arranque_de` da el *starttime* vivo de un pid (campo 22 de `/proc/PID/stat`),
+    /// o `None` si no se puede leer. La guarda de conservación de #154 sólo **rechaza**
+    /// conservar un corte cuando `arranque_de` **prueba** un reciclaje —devuelve un
+    /// starttime legible y **distinto** al anotado—; si no se puede leer, conserva
+    /// (fail-closed: no poder leerlo no prueba que sea otro proceso). Así un pid
+    /// reciclado tras un Exit perdido deja de conservar el corte del dueño viejo y el
+    /// barrido vuelve a su auto-curado, sin descortar a un proceso vivo legítimo cuyo
+    /// exe simplemente se volvió ilegible (#154 F2).
+    pub(crate) fn reconciliar_con<V, A, S>(
+        &mut self,
+        deseados: &HashMap<u32, (u32, String, u64)>,
+        vive: V,
+        arranque_de: A,
+        sigue_cortado: S,
+    ) -> Vec<String>
+    where
+        V: Fn(u32) -> bool,
+        A: Fn(u32) -> Option<u64>,
+        S: Fn(u32, &str) -> bool,
+    {
         let mut errores = Vec::new();
-        for (&pid, &uid) in deseados {
+        for (&pid, (uid, exe, arranque)) in deseados {
+            let uid = *uid;
+            let arranque = *arranque;
             // Re-bloqueamos si el pid no está marcado, o si lo está pero con OTRO
             // uid. El uid importa porque desde que `limpiar` conserva el marcador
             // cuando el borrado del mapa falla de verdad, un pid puede quedar
@@ -906,7 +1039,15 @@ impl<M: MotorBpf> Enforcer<M> {
             // red quedaría abierta pese a lo pedido (fail-open). `bloquear`
             // escribe la clave del uid nuevo y actualiza el marcador.
             if self.marcados.get(&pid) != Some(&uid) {
-                if let Err(e) = self.bloquear(uid, pid) {
+                // #152: no re-marcar un pid que ya salió entre la foto y esta
+                // aplicación. La foto lo vio deseado, pero si su evento `Exit` lo
+                // limpió entretanto, re-marcarlo dejaría una clave M0 colgada que
+                // podría cortarle la red a otro proceso que recicle el (uid, pid). Se
+                // relee la liveness fresca; si salió, se saltea (su Exit ya limpió).
+                if !vive(pid) {
+                    continue;
+                }
+                if let Err(e) = self.bloquear_exe(uid, pid, exe, arranque) {
                     errores.push(e);
                 }
             } else {
@@ -919,6 +1060,32 @@ impl<M: MotorBpf> Enforcer<M> {
                 // (#148). Fail-closed: la clave sigue cortando; sólo se deja de
                 // reintentar su borrado.
                 self.limpiezas_pendientes.remove(&(uid, pid));
+                // #154 — refrescar la identidad anotada con la de la foto (dato fresco y
+                // verdadero). El reintento periódico pudo marcar este pid con identidad
+                // vacía (exe `""`, arranque `0`) al re-aplicar un corte cuyo `block`
+                // inicial falló; sin refrescar, ese vacío quedaría pegado y la guarda de
+                // sobrantes no lo reconocería si el pid cae después en el escenario de
+                // exe ilegible, bajándole el M0. Sólo se entra acá con el pid vivo y
+                // deseado bajo el mismo uid, así que la identidad de la foto es la suya.
+                // Sólo con exe no vacío, para no pisar una anotación buena con el
+                // placeholder de pruebas.
+                if !exe.is_empty() {
+                    // Si la foto no pudo leer el starttime (`0`) pero ya había uno bueno
+                    // anotado, se conserva el viejo: degradarlo a `0` apagaría la
+                    // detección de reciclaje para ese pid.
+                    let arranque = if arranque != 0 {
+                        arranque
+                    } else {
+                        self.marcados_ident.get(&pid).map_or(0, |i| i.arranque)
+                    };
+                    self.marcados_ident.insert(
+                        pid,
+                        IdentidadMarcada {
+                            exe: exe.clone(),
+                            arranque,
+                        },
+                    );
+                }
             }
         }
         // Candidatos a limpiar: los pids con corte total M0 (`marcados`) y también
@@ -938,6 +1105,45 @@ impl<M: MotorBpf> Enforcer<M> {
             .filter(|pid| !deseados.contains_key(pid))
             .collect();
         for pid in sobrantes {
+            // #154 — fail-closed: un pid vivo cuyo PROGRAMA anotado sigue cortado por
+            // la política conserva su corte total (y su dominio) aunque su ejecutable
+            // ACTUAL no se pueda clasificar —ilegible (zombie), borrado (` (deleted)`)
+            // o renombrado—, porque se juzga por el exe ANOTADO (`marcados_ident`), no
+            // por el que `/proc` reporta ahora (que puede mentir y hacerlo caer de
+            // `deseados`). Si ese exe ya no está cortado —el usuario apagó el switch—,
+            // `sigue_cortado` da `false` y cae al camino normal, que baja el M0. La
+            // liveness es fresca (`vive`), no la foto, así que también conserva el M0 de
+            // un pid que un handler marcó/forkeó después de la foto (#152). Simétrico a
+            // la conservación de dominio de #150.
+            //
+            // Pero NO conserva si se PRUEBA un reciclaje: cuando `arranque_de` da un
+            // starttime vivo legible y DISTINTO al anotado, la identidad anotada es de
+            // un proceso que ya salió (con su Exit perdido) y el kernel reusó el pid; se
+            // deja caer al camino normal, que baja el corte del dueño viejo (auto-curado
+            // restaurado) y no deja sin red al proceso nuevo inocente. Fail-closed: sólo
+            // se rechaza conservar con prueba positiva; un starttime ilegible o
+            // desconocido conserva. Límite conocido: un `exec` CONSERVA el starttime, así
+            // que un `exec` perdido hacia un binario no cortado mantiene el corte del
+            // binario viejo hasta el próximo evento de ese pid —inherente a no confiar en
+            // el exe actual para cerrar #154—.
+            if vive(pid) {
+                if let (Some(&uid), Some(ident)) =
+                    (self.marcados.get(&pid), self.marcados_ident.get(&pid))
+                {
+                    // `arranque == 0` es «starttime desconocido» (el placeholder del
+                    // reintento periódico, o un `/proc/PID/stat` ilegible al marcar):
+                    // nunca prueba reciclaje, así que no se rechaza conservar por él.
+                    let reciclado = ident.arranque != 0
+                        && matches!(arranque_de(pid), Some(vivo) if vivo != ident.arranque);
+                    if !reciclado && sigue_cortado(uid, &ident.exe) {
+                        // La clave está presente a propósito: se drena cualquier
+                        // limpieza pendiente obsoleta de esta identidad (igual que el
+                        // `else` del loop de deseados) y se conserva TODO.
+                        self.limpiezas_pendientes.remove(&(uid, pid));
+                        continue;
+                    }
+                }
+            }
             // Un candidato con enrolado de dominio que sigue VIVO (tiene entrada
             // `/proc/PID`) sólo perdió el corte total M0, o nunca lo tuvo: su regla
             // de dominio sigue vigente, así que se le baja únicamente el kill-switch
@@ -952,7 +1158,7 @@ impl<M: MotorBpf> Enforcer<M> {
             // su exec. Un candidato sin enrolado de dominio (sólo marcado) no tiene
             // M2 que conservar, así que `limpiar` y `desmarcar_kill_switch` hacen lo
             // mismo y se usa `limpiar`.
-            let conservar_m2 = self.dominio.contains_key(&pid) && vivos.contains(&pid);
+            let conservar_m2 = self.dominio.contains_key(&pid) && vive(pid);
             let resultado = if conservar_m2 {
                 self.desmarcar_kill_switch(pid)
             } else {
@@ -1001,7 +1207,7 @@ impl<M: MotorBpf> Enforcer<M> {
         // tener éxito se saca, si falla se deja para el próximo barrido.
         let fallidos: Vec<(u32, u32)> = self.cortes_fallidos.iter().copied().collect();
         for (uid, pid) in fallidos {
-            if deseados.get(&pid) == Some(&uid) {
+            if deseados.get(&pid).map(|(u, _, _)| *u) == Some(uid) {
                 continue;
             }
             match self.firewall.unblock(uid, pid) {
@@ -1120,6 +1326,14 @@ impl<M: MotorBpf> Enforcer<M> {
     #[cfg(test)]
     pub fn marcados(&self) -> usize {
         self.marcados.len()
+    }
+
+    /// La identidad anotada de un pid marcado (`exe`, `arranque`). Para las pruebas.
+    #[cfg(test)]
+    pub fn marcados_ident_de(&self, pid: u32) -> Option<(String, u64)> {
+        self.marcados_ident
+            .get(&pid)
+            .map(|i| (i.exe.clone(), i.arranque))
     }
 
     /// Cuántas limpiezas M0 quedan pendientes de reintento. Para las pruebas.
@@ -3224,5 +3438,437 @@ mod tests {
             motivo.contains("CAP_NET_ADMIN"),
             "el error no es accionable (no nombra la capacidad que falta): {motivo}"
         );
+    }
+
+    // ── #154 / #152: el barrido juzga por el exe anotado y por liveness fresca ──
+
+    const APP: &str = "/usr/bin/app";
+    /// Starttime de prueba de la encarnación marcada.
+    const ARR: u64 = 111;
+
+    fn deseado(pid: u32, uid: u32, exe: &str) -> HashMap<u32, (u32, String, u64)> {
+        HashMap::from([(pid, (uid, exe.to_string(), ARR))])
+    }
+
+    /// #154 (caso zombie): un líder multihilo cuyo hilo principal salió sigue vivo (`/proc/PID` existe)
+    /// pero `/proc/PID/exe` da ENOENT, así que `identidad_de` devuelve `None`.
+    /// A nivel reconcile el pid cae de `deseados` (su exe actual no clasifica) y sólo
+    /// el exe anotado al marcarlo lo salva: conserva el corte total, no se le baja.
+    #[test]
+    fn reconciliar_con_conserva_el_corte_de_un_lider_multihilo_zombie_con_exe_ilegible() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        // `/proc/PID/exe` ilegible: no hay identidad actual que clasificar
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(ARR),
+            |uid, exe| uid == 2000 && exe == APP,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "el pid vivo y cortado sigue marcado");
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    /// #154 (caso borrado): el ejecutable se borró o reemplazó en vivo: `readlink` da
+    /// `"/usr/bin/app (deleted)"`, un exe que la política no conoce.
+    /// A nivel reconcile el pid cae de `deseados` (su exe actual no clasifica) y sólo
+    /// el exe anotado al marcarlo lo salva: conserva el corte total, no se le baja.
+    #[test]
+    fn reconciliar_con_conserva_el_corte_si_el_ejecutable_fue_borrado_o_reemplazado() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        // exe actual: "/usr/bin/app (deleted)" (no matchea la política)
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(ARR),
+            |uid, exe| uid == 2000 && exe == APP,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "el pid vivo y cortado sigue marcado");
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    /// #154 (caso renombrado): el ejecutable se renombró con `mv` mientras corría: `readlink` da
+    /// otra ruta ("/usr/bin/app2"), que la política no corta.
+    /// A nivel reconcile el pid cae de `deseados` (su exe actual no clasifica) y sólo
+    /// el exe anotado al marcarlo lo salva: conserva el corte total, no se le baja.
+    #[test]
+    fn reconciliar_con_conserva_el_corte_si_el_ejecutable_fue_renombrado_in_place() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        // exe actual: "/usr/bin/app2" (otra ruta, no cortada)
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(ARR),
+            |uid, exe| uid == 2000 && exe == APP,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "el pid vivo y cortado sigue marcado");
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    /// Borde de la guarda de #154 (no es roja sin el fix: pasa también con el código
+    /// viejo): si el exe anotado YA NO está cortado —el usuario apagó el switch del
+    /// programa—, el corte baja. Evita que la guarda «conserve siempre».
+    #[test]
+    fn reconciliar_con_baja_el_corte_si_el_exe_anotado_ya_no_esta_cortado() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        let errores = e.reconciliar_con(&HashMap::new(), |p| p == 42, |_| Some(ARR), |_, _| false);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.motor().quitados, vec![clave(2000, 42)]);
+    }
+
+    /// #154: la guarda no conserva a un pid que ya no vive aunque su exe siga
+    /// cortado: ese se limpia (su Exit no llegó) y no deja la clave colgada.
+    #[test]
+    fn reconciliar_con_limpia_un_pid_muerto_aunque_su_exe_siga_cortado() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        let errores = e.reconciliar_con(&HashMap::new(), |_| false, |_| Some(ARR), |_, _| true);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.motor().quitados, vec![clave(2000, 42)]);
+    }
+
+    /// Identidad por `(uid, pid)`: la política se consulta con el uid con que se
+    /// marcó. Un pid marcado bajo otro uid que el cortado no se conserva por el
+    /// hecho de que el MISMO exe esté cortado para otro usuario.
+    #[test]
+    fn reconciliar_con_consulta_la_politica_con_el_uid_anotado_no_con_otro() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(3000, 42, APP, ARR).expect("M0");
+
+        // Sólo el uid 2000 tiene APP cortado; el pid está marcado bajo el 3000.
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(ARR),
+            |uid, exe| uid == 2000 && exe == APP,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(
+            e.marcados(),
+            0,
+            "bajo el uid 3000 el programa no está cortado"
+        );
+        assert_eq!(e.motor().quitados, vec![clave(3000, 42)]);
+    }
+
+    /// Conservar un pid no frena la limpieza de otro: el sobrante cuyo exe ya no
+    /// está cortado baja aunque su vecino se conserve.
+    #[test]
+    fn reconciliar_con_conserva_solo_al_pid_cuyo_exe_sigue_cortado() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+        e.bloquear_exe(2000, 43, "/usr/bin/otro", ARR).expect("M0");
+
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |_| true,
+            |_| Some(ARR),
+            |_, exe| exe == APP,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+        assert_eq!(e.motor().quitados, vec![clave(2000, 43)]);
+    }
+
+    /// #152 escenario 2: un deseado de la foto que murió antes de aplicarla (su
+    /// `Exit` ya lo limpió) no se re-marca: re-marcarlo dejaría una clave M0 colgada
+    /// que podría cortarle la red a otro proceso que recicle el pid.
+    #[test]
+    fn reconciliar_con_no_remarca_un_deseado_que_murio_entre_la_foto_y_la_aplicacion() {
+        let mut e = enforcer_falso();
+
+        let errores = e.reconciliar_con(
+            &deseado(42, 2000, APP),
+            |_| false,
+            |_| Some(ARR),
+            |_, _| true,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0, "no queda marcado");
+        assert!(
+            e.motor().insertados.is_empty(),
+            "{:?}",
+            e.motor().insertados
+        );
+    }
+
+    /// Contraparte de la anterior: el deseado que sí vive se marca, con el exe de
+    /// la foto anotado (después el barrido lo juzga por él).
+    #[test]
+    fn reconciliar_con_marca_un_deseado_vivo_y_anota_su_exe() {
+        let mut e = enforcer_falso();
+
+        let errores = e.reconciliar_con(
+            &deseado(42, 2000, APP),
+            |p| p == 42,
+            |_| Some(ARR),
+            |_, _| false,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+        assert_eq!(e.motor().insertados, vec![(clave(2000, 42), DENY)]);
+        // Anotado: un segundo barrido sin deseados lo conserva por ese exe.
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(ARR),
+            |_, exe| exe == APP,
+        );
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+    }
+
+    /// #152: un pid ausente de la foto pero vivo y cortado ahora (un handler lo
+    /// marcó después de la foto) conserva su M0; con la liveness de la foto, que no
+    /// lo tenía, el barrido se lo habría bajado.
+    #[test]
+    fn reconciliar_con_conserva_un_pid_marcado_por_un_handler_despues_de_la_foto() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 99, APP, ARR).expect("M0");
+
+        let errores = e.reconciliar_con(&HashMap::new(), |p| p == 99, |_| Some(ARR), |_, _| true);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    // ── #154 F2: reciclaje del pid (starttime) ─────────────────────────────────
+
+    /// Corta `APP` para el uid 2000: la política viva de las pruebas de F2.
+    fn corta_app(uid: u32, exe: &str) -> bool {
+        uid == 2000 && exe == APP
+    }
+
+    /// #154 F2: el pid marcado salió con su `Exit` perdido y el kernel reusó el
+    /// número para otro proceso. El starttime vivo (222) difiere del anotado (111):
+    /// se prueba el reciclaje, no se conserva el corte del dueño viejo y el barrido
+    /// vuelve a su auto-curado (si no, el proceso inocente quedaría sin red).
+    #[test]
+    fn reconciliar_con_baja_el_corte_de_un_pid_reciclado_por_otro_proceso() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |p| (p == 42).then_some(222),
+            corta_app,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0, "el pid reciclado no hereda el corte viejo");
+        assert_eq!(e.motor().quitados, vec![clave(2000, 42)]);
+    }
+
+    /// Borde de F2: mismo starttime = misma encarnación: se conserva el corte.
+    #[test]
+    fn reconciliar_con_conserva_el_corte_si_el_starttime_vivo_es_el_anotado() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+
+        let errores = e.reconciliar_con(
+            &HashMap::new(),
+            |p| p == 42,
+            |p| (p == 42).then_some(111),
+            corta_app,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    /// Borde de F2 (fail-closed): si el starttime vivo no se puede leer, no se
+    /// prueba el reciclaje y se conserva el corte.
+    #[test]
+    fn reconciliar_con_conserva_el_corte_si_el_starttime_vivo_es_ilegible() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+
+        let errores = e.reconciliar_con(&HashMap::new(), |p| p == 42, |_| None, corta_app);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    /// Borde de F2: un starttime anotado `0` es «desconocido» y nunca prueba
+    /// reciclaje, aunque el vivo sea distinto.
+    #[test]
+    fn reconciliar_con_un_starttime_anotado_desconocido_nunca_cuenta_como_reciclaje() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 0).expect("M0");
+
+        let errores = e.reconciliar_con(&HashMap::new(), |p| p == 42, |_| Some(999), corta_app);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1);
+        assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    // ── #154 F1: el refresh de identidad del `else` de deseados ────────────────
+
+    /// F1: el reintento periódico marca con identidad vacía (`bloquear`). Cuando el
+    /// pid vuelve a aparecer deseado bajo el mismo uid, la foto refresca esa
+    /// identidad; si no, el `""` quedaría pegado y el siguiente barrido, con el pid
+    /// fuera de la foto, no reconocería su programa cortado y le bajaría el M0.
+    #[test]
+    fn reconciliar_con_refresca_la_identidad_vacia_del_reintento_periodico() {
+        let mut e = enforcer_falso();
+        e.bloquear(2000, 42).expect("M0 con identidad vacía");
+        assert_eq!(e.marcados_ident_de(42), Some((String::new(), 0)));
+
+        let errores =
+            e.reconciliar_con(&deseado(42, 2000, APP), |_| true, |_| Some(ARR), corta_app);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados_ident_de(42), Some((APP.to_string(), ARR)));
+
+        let errores = e.reconciliar_con(&HashMap::new(), |_| true, |_| Some(ARR), corta_app);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "la identidad refrescada conserva el corte");
+    }
+
+    /// El refresh no pisa una identidad buena con el placeholder vacío de las
+    /// pruebas/atajos (foto con exe `""`).
+    #[test]
+    fn reconciliar_con_no_pisa_una_identidad_real_con_un_exe_vacio() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        let errores = e.reconciliar_con(&deseado(42, 2000, ""), |_| true, |_| Some(ARR), corta_app);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados_ident_de(42), Some((APP.to_string(), ARR)));
+    }
+
+    /// El refresh con una foto que no pudo leer el starttime (`0`) no degrada un
+    /// starttime bueno ya anotado: degradarlo a `0` apagaría la detección de
+    /// reciclaje de ese pid.
+    #[test]
+    fn reconciliar_con_el_refresco_con_arranque_cero_conserva_el_starttime_bueno() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+        let deseados = HashMap::from([(42, (2000, APP.to_string(), 0))]);
+
+        let errores = e.reconciliar_con(&deseados, |_| true, |_| Some(111), corta_app);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados_ident_de(42), Some((APP.to_string(), 111)));
+    }
+
+    /// Un pid reciclado que SÍ figura en la foto de deseados (mismo uid) no baja el
+    /// corte: el refresco deja la identidad nueva.
+    #[test]
+    fn reconciliar_con_un_pid_reciclado_que_sigue_deseado_refresca_la_identidad_y_no_baja_el_corte()
+    {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+        let deseados = HashMap::from([(42, (2000, "/appnuevo".to_string(), 222))]);
+
+        let errores = e.reconciliar_con(
+            &deseados,
+            |_| true,
+            |_| Some(222),
+            |uid, exe| uid == 2000 && (exe == APP || exe == "/appnuevo"),
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 1, "está deseado: el corte no se baja");
+        assert_eq!(
+            e.marcados_ident_de(42),
+            Some(("/appnuevo".to_string(), 222))
+        );
+    }
+
+    /// Tras bajar el corte de un pid reciclado no quedan limpiezas pendientes ni
+    /// marcados sobrantes.
+    #[test]
+    fn reconciliar_con_bajar_el_corte_de_un_pid_reciclado_no_deja_limpiezas_pendientes() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+
+        let errores = e.reconciliar_con(&HashMap::new(), |p| p == 42, |_| Some(222), corta_app);
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.limpiezas_pendientes(), 0);
+    }
+
+    // ── lockstep de `marcados_ident` con `marcados` ────────────────────────────
+
+    #[test]
+    fn limpiar_borra_la_identidad_anotada() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+        assert_eq!(e.marcados_ident_de(42), Some((APP.to_string(), ARR)));
+
+        e.limpiar(42).expect("limpiar");
+
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.marcados_ident_de(42), None, "no queda identidad vieja");
+        // Y re-marcar con el atajo no hereda la anterior.
+        e.bloquear(2000, 42).expect("M0");
+        assert_eq!(e.marcados_ident_de(42), Some((String::new(), 0)));
+    }
+
+    #[test]
+    fn desmarcar_el_kill_switch_borra_la_identidad_anotada() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, ARR).expect("M0");
+
+        e.desmarcar_kill_switch(42).expect("desmarcar");
+
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.marcados_ident_de(42), None);
+    }
+
+    #[test]
+    fn re_marcar_el_mismo_pid_sobreescribe_la_identidad() {
+        let mut e = enforcer_falso();
+        e.bloquear_exe(2000, 42, APP, 111).expect("M0");
+        e.bloquear_exe(2000, 42, "/usr/bin/otro", 222).expect("M0");
+
+        assert_eq!(e.marcados(), 1);
+        assert_eq!(
+            e.marcados_ident_de(42),
+            Some(("/usr/bin/otro".to_string(), 222))
+        );
+    }
+
+    #[test]
+    fn un_bloqueo_fallido_no_anota_identidad() {
+        let motor = MotorFalso {
+            falla_al_insertar: Some(error_mapa_lleno()),
+            ..Default::default()
+        };
+        let mut e = Enforcer::nuevo(Firewall::con_motor(motor).unwrap());
+
+        assert!(e.bloquear_exe(2000, 42, APP, ARR).is_err());
+
+        assert_eq!(e.marcados(), 0);
+        assert_eq!(e.marcados_ident_de(42), None, "sin marca no hay identidad");
     }
 }
