@@ -1096,6 +1096,19 @@ impl<M: MotorBpf> Enforcer<M> {
                 self.cortes_fallidos.remove(&(uid, pid));
                 continue;
             }
+            // Sin `deseados`, el reintento no puede resolver cuál identidad de un pid
+            // es la viva. Sólo re-bloquea un corte fallido inequívoco: el único de su
+            // pid y sin otro corte marcado que pisar. Si el pid ya tiene un corte
+            // activo bajo otra identidad, o junta varias entradas (dos `block`
+            // fallidos tras reciclar el pid), re-bloquear acá pisaría el corte vivo o
+            // descartaría la hermana deseada (vía `anotar_cortes_obsoletos`, que al
+            // re-bloquear la de menor uid manda la otra a borrar). Esos quedan para
+            // `reconciliar`, que sí tiene `deseados` para elegir la identidad correcta
+            // y drenar las obsoletas.
+            let entradas_del_pid = self.cortes_fallidos.iter().filter(|e| e.1 == pid).count();
+            if self.marcados.contains_key(&pid) || entradas_del_pid > 1 {
+                continue;
+            }
             if let Err(e) = self.bloquear(uid, pid) {
                 errores.push(e);
             }
@@ -2192,33 +2205,64 @@ mod tests {
         assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 0));
     }
 
-    /// Dos cortes fallidos del mismo pid bajo uids distintos: al re-bloquear uno,
-    /// el otro pasa a borrar y no se re-bloquea desde el snapshot viejo.
+    /// #156: un pid que junta dos cortes fallidos bajo distinta identidad (dos
+    /// `block` fallidos tras reciclar el pid) y sin ningún corte marcado no se
+    /// resuelve en el reintento periódico: éste no sabe cuál es la identidad viva y
+    /// re-bloquear la de menor uid mandaría la otra (quizá la deseada) a
+    /// `limpiezas_pendientes`, que el próximo barrido borra (fail-open). Las dos
+    /// quedan intactas para `reconciliar`, que sí tiene `deseados`.
+    ///
+    /// Se prueba con la deseada MAYOR (el caso del issue: `BTreeSet` recorre el menor
+    /// uid primero), con la deseada MENOR y con uids no contiguos: el guard cubre la
+    /// clase "más de una entrada por pid", no un uid puntual.
     #[test]
-    fn al_rebloquear_un_corte_fallido_no_se_rebloquea_el_otro_del_mismo_pid() {
-        let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
-        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
-        assert!(e.bloquear(1000, 42).is_err());
-        e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
-        assert!(e.bloquear(3000, 42).is_err());
-        assert_eq!(e.cortes_fallidos(), 2);
+    fn el_reintento_no_descarta_el_corte_deseado_de_un_pid_con_dos_cortes_fallidos() {
+        for (otro, deseado) in [(1000u32, 2000u32), (2000, 1000), (1000, 3000)] {
+            let mut e = Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).unwrap());
+            e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+            assert!(e.bloquear(otro, 42).is_err());
+            e.firewall.motor.falla_al_insertar = Some(error_borrado_real());
+            assert!(e.bloquear(deseado, 42).is_err());
+            assert_eq!(
+                (e.marcados(), e.cortes_fallidos()),
+                (0, 2),
+                "partida: dos cortes fallidos y ningún marcador ({otro}, {deseado})"
+            );
 
-        let errores = e.reintentar_pendientes_m0();
-        assert!(errores.is_empty(), "{errores:?}");
-        assert_eq!(
-            e.firewall.motor.insertados.len(),
-            1,
-            "sólo se re-bloquea una identidad: {:?}",
-            e.firewall.motor.insertados
-        );
-        assert_eq!(e.marcados(), 1);
-        assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 1));
-        let vivo = *e.marcados.get(&42).unwrap();
+            // El `block` del reintento tendría éxito (el motor ya está sano).
+            let errores = e.reintentar_pendientes_m0();
+            assert!(errores.is_empty(), "{errores:?}");
+            assert!(
+                e.firewall.motor.insertados.is_empty(),
+                "el reintento no re-bloquea un pid ambiguo ({otro}, {deseado}): {:?}",
+                e.firewall.motor.insertados
+            );
+            assert_eq!(
+                (e.marcados(), e.cortes_fallidos(), e.limpiezas_pendientes()),
+                (0, 2, 0),
+                "ninguna de las dos se descarta ni se manda a borrar ({otro}, {deseado})"
+            );
+            assert!(
+                e.firewall.motor.quitados.is_empty(),
+                "no se borra ninguna clave: {:?}",
+                e.firewall.motor.quitados
+            );
 
-        let errores = e.reintentar_pendientes_m0();
-        assert!(errores.is_empty(), "{errores:?}");
-        assert!(!e.firewall.motor.quitados.contains(&clave(vivo, 42)));
-        assert_eq!((e.marcados(), e.limpiezas_pendientes()), (1, 0));
+            // `reconciliar` sí resuelve: corta la deseada y drena la otra.
+            let mut deseados = HashMap::new();
+            deseados.insert(42u32, deseado);
+            let errores = e.reconciliar(&deseados, &HashSet::new());
+            assert!(errores.is_empty(), "{errores:?}");
+            assert_eq!(e.marcados.get(&42), Some(&deseado));
+            assert_eq!(
+                e.firewall.motor.insertados,
+                vec![(clave(deseado, 42), 1)],
+                "queda cortada la identidad deseada ({otro}, {deseado})"
+            );
+            assert!(e.firewall.motor.quitados.contains(&clave(otro, 42)));
+            assert!(!e.firewall.motor.quitados.contains(&clave(deseado, 42)));
+            assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 0));
+        }
     }
 
     /// `hay_pendientes_m0` refleja el estado: falso al inicio, verdadero
