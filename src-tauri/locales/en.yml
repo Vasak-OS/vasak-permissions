@@ -93,6 +93,12 @@ resources:
     explanation: >-
       It will be able to search the web and read pages on your behalf to answer
       you. It does not sign in to your accounts or send anything in your name.
+  diagnostics:
+    title: Let {0} check your system's health?
+    explanation: >-
+      It will be able to read your system's health —units that failed and recent
+      crashes— to help diagnose problems. It only reads this information; it does
+      not change anything.
 
 blocked:
   camera: "{0} tried to use the camera"
