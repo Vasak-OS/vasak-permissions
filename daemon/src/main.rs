@@ -6183,18 +6183,20 @@ mod tests_reask {
         let ultimo_lock = barrido[..gate]
             .rfind(".lock()")
             .expect("el candado del predicado");
-        // Todo `.lock()` previo al gate se consume en una cadena temporal (`.lock().ok()
-        // ...`): ligar el guard a una variable (`let _g = ...lock()`) lo sostendría
-        // hasta el final del bloque, o sea a través del resync.
+        // Todo `.lock()` previo al gate se CONSUME inline, como temporario: tiene que
+        // seguir `.ok()` y enseguida `.and_then(` o `.map(`, de modo que el guard sólo
+        // existe como parámetro del cierre. Cualquier otra forma lo deja ligado a un
+        // binding (`let _g = ...lock().ok();`, `let guard = ...lock()...;`) o a un
+        // `if let`/`match`, y lo sostendría a través del resync (deadlock).
         for (i, _) in barrido[..gate].match_indices(".lock()") {
             let sigue: String = barrido[i + ".lock()".len()..]
                 .chars()
                 .filter(|c| !c.is_whitespace())
-                .take(4)
+                .take(15)
                 .collect();
-            assert_eq!(
-                sigue, ".ok(",
-                "el guard del enforcer no se liga a una variable"
+            assert!(
+                sigue.starts_with(".ok().and_then(") || sigue.starts_with(".ok().map("),
+                "el guard del enforcer debe consumirse inline, sin ligarse a nada: {sigue:?}"
             );
         }
         let abiertas = barrido[ultimo_lock..gate].matches('{').count();
