@@ -683,8 +683,41 @@ impl<M: MotorBpf> Enforcer<M> {
         // El pid sale: ningún uid es ya su corte deseado, así que sus cortes
         // fallidos (si los hubiera) quedan obsoletos y se pasan a borrar, para que
         // un reciclaje posterior del pid no los re-bloquee sobre otro proceso
-        // (fail-open, ver `anotar_cortes_obsoletos`).
+        // (fail-open, ver `anotar_cortes_obsoletos`). Esto es correcto SÓLO cuando
+        // consta que el pid salió —el evento `Exit`— o que su política cambió —un
+        // `exec` hacia un binario no cortado—: en ambos el corte deseado realmente
+        // dejó de existir. El barrido NO tiene esa certeza (un pid vivo puede
+        // haberse caído de la foto porque su exe dejó de resolver), así que usa
+        // [`Self::limpiar_capas`], que no drena, y deja la tabla al loop guardado de
+        // `cortes_fallidos` de [`Self::reconcile_with`] (#162).
         self.anotar_cortes_obsoletos(pid, None);
+        self.limpiar_capas(pid)
+    }
+
+    /// Baja las dos capas de corte de un pid —el dominio M2 (IPs + forzado del
+    /// resolvedor) y el kill-switch M0— **sin** drenar sus cortes deseados fallidos
+    /// ([`Self::cortes_fallidos`]). Es el cuerpo que comparten [`Self::limpiar`] (que
+    /// antes drena, para el evento `Exit`/`exec`) y el loop de **sobrantes** de
+    /// [`Self::reconcile_with`].
+    ///
+    /// # Por qué el barrido no drena acá (#162)
+    ///
+    /// Un sobrante del barrido es un pid marcado/enrolado que no está en `deseados`.
+    /// Que falte de la foto NO prueba que su corte deseado se haya ido: su
+    /// `/proc/PID/exe` pudo dejar de resolver —ilegible (zombie), borrado o
+    /// renombrado— y así caerse de ella aunque el proceso siga vivo y la política lo
+    /// siga cortando (el caso de evasión por borrado del exe de #154). Si ese pid
+    /// cargaba un corte fallido con la identidad VIVA (su `block` no entró por mapa
+    /// lleno) y además quedó un marcador STALE suyo bajo otro uid, drenar acá —como
+    /// hace `limpiar` vía `anotar_cortes_obsoletos(pid, None)`— borraría ese corte
+    /// deseado del proceso vivo denegado antes de que el loop de `cortes_fallidos` lo
+    /// evalúe: y como `unblock` de una clave ausente cuenta como éxito, se perdería
+    /// para siempre (fail-open, hallazgo de CodeRabbit en #162). El loop de
+    /// `cortes_fallidos` de `reconcile_with` ya juzga cada entrada con la guarda de
+    /// vivo-denegado (liveness fresca + reciclaje por starttime + exe anotado
+    /// `still_cut`), así que es la única autoridad sobre esa tabla en el barrido:
+    /// conserva la del proceso vivo y drena la del muerto, reciclado o liberado.
+    fn limpiar_capas(&mut self, pid: u32) -> Result<(), String> {
         if let Some(dom) = self.dominio.remove(&pid) {
             let pid_key = clave(dom.uid, pid);
             for ip in dom.ips {
@@ -1190,13 +1223,19 @@ impl<M: MotorBpf> Enforcer<M> {
             // si se comparara el ejecutable (fail-open). El costo es que un pid
             // reciclado mientras tanto conserva un dominio ajeno (fail-closed) hasta
             // su exec. Un candidato sin enrolado de dominio (sólo marcado) no tiene
-            // M2 que conservar, así que `limpiar` y `desmarcar_kill_switch` hacen lo
-            // mismo y se usa `limpiar`.
+            // M2 que conservar, así que `limpiar_capas` y `desmarcar_kill_switch`
+            // hacen lo mismo y se usa `limpiar_capas`.
+            //
+            // Las dos variantes bajan las capas SIN drenar `cortes_fallidos`: en el
+            // barrido, esa tabla la gobierna sólo el loop guardado de más abajo, que
+            // conserva el corte fallido de un proceso vivo denegado aunque se haya
+            // caído de la foto (#162). `limpiar` —que sí drena— es del evento
+            // `Exit`/`exec`, donde consta que el corte deseado se fue.
             let conservar_m2 = self.dominio.contains_key(&pid) && vive(pid);
             let resultado = if conservar_m2 {
                 self.desmarcar_kill_switch(pid)
             } else {
-                self.limpiar(pid)
+                self.limpiar_capas(pid)
             };
             if let Err(e) = resultado {
                 errores.push(e);
@@ -3883,6 +3922,70 @@ mod tests {
             e.motor().insertados
         );
         assert!(!e.hay_cortes_fallidos(), "la fallida stale se drena");
+    }
+
+    /// Exe que la política YA NO corta: el del marcador stale del pid 42 bajo 1000.
+    const OTRO_EXE: &str = "/usr/bin/otro";
+
+    /// F1 de #162: el pid 42 tiene un marcador STALE bajo 1000 (`OTRO_EXE`, starttime
+    /// viejo; su `Exit` se perdió) y, además, un corte fallido VIVO bajo 2000 (`APP`,
+    /// `START`, la encarnación actual que la política sigue cortando).
+    fn enforcer_con_marcador_stale_y_corte_fallido_vivo_del_pid_42() -> Enforcer<MotorFalso> {
+        let mut e = enforcer_falso();
+        e.block_with_identity(1000, 42, OTRO_EXE, START_VIEJO)
+            .expect("marcador stale");
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(
+            e.block_with_identity(2000, 42, APP, START).is_err(),
+            "mapa lleno"
+        );
+        assert_eq!(e.marcados.get(&42), Some(&1000));
+        assert_eq!(e.cortes_fallidos(), 1);
+        e
+    }
+
+    /// F1 de #162 (CWE-636): el barrido de sobrantes baja el marcador stale de 1000
+    /// SIN drenar el corte fallido vivo de 2000. Si lo drenara, antes de que la
+    /// guarda de conservación lo vea, el `unblock` de una clave ausente cuenta como
+    /// éxito y el corte deseado de un proceso vivo se perdería para siempre.
+    #[test]
+    fn el_reconcile_del_tick_conserva_el_corte_fallido_vivo_cuando_el_marcador_es_stale() {
+        let mut e = enforcer_con_marcador_stale_y_corte_fallido_vivo_del_pid_42();
+
+        let errores = e.reconcile_with(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(START),
+            |uid, exe| (uid, exe) == (2000, APP),
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.hay_cortes_fallidos(),
+            "el corte vivo denegado se conserva"
+        );
+        assert_eq!(e.cortes_fallidos(), 1);
+        assert!(
+            !e.motor().quitados.contains(&clave(2000, 42)),
+            "no se baja la clave del corte vivo: {:?}",
+            e.motor().quitados
+        );
+        assert!(
+            e.motor().quitados.contains(&clave(1000, 42)),
+            "el marcador stale sí se limpia: {:?}",
+            e.motor().quitados
+        );
+
+        // Recuperado el mapa, el reintento re-aplica el corte conservado.
+        e.firewall.motor.falla_al_insertar = None;
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "el corte de 2000 se re-aplicó: {:?}",
+            e.motor().insertados
+        );
+        assert!(!e.hay_cortes_fallidos());
     }
 
     // ── #158 / CodeRabbit en #162: la conservación del corte fallido vivo ──────
