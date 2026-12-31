@@ -1225,12 +1225,7 @@ impl<M: MotorBpf> Enforcer<M> {
             // borrar su clave BPF por identidad completa. Al tener éxito (ENOENT
             // incluido) se saca; si falla, se deja para el próximo barrido
             // (fail-closed).
-            match self.firewall.unblock(uid, pid) {
-                Ok(()) => {
-                    self.limpiezas_pendientes.remove(&(uid, pid));
-                }
-                Err(e) => errores.push(e),
-            }
+            self.reintentar_unblock_huerfana(uid, pid, &mut errores);
         }
 
         // Cortes deseados cuyo `block` falló (#148/#155). El loop de deseados de
@@ -1280,6 +1275,20 @@ impl<M: MotorBpf> Enforcer<M> {
             .iter()
             .map(|(&k, v)| (k, v.clone()))
             .collect()
+    }
+
+    /// Reintenta borrar la clave BPF de una limpieza M0 huérfana `(uid, pid)` —su
+    /// pid está libre o re-bloqueado bajo otro uid—. Al tener éxito (ENOENT
+    /// incluido) la saca de pendientes; si falla, la deja para el próximo barrido
+    /// (fail-closed). La comparten [`Self::reconcile_with`] y
+    /// [`Self::reintentar_pendientes_m0`].
+    fn reintentar_unblock_huerfana(&mut self, uid: u32, pid: u32, errores: &mut Vec<String>) {
+        match self.firewall.unblock(uid, pid) {
+            Ok(()) => {
+                self.limpiezas_pendientes.remove(&(uid, pid));
+            }
+            Err(e) => errores.push(e),
+        }
     }
 
     /// Si hay trabajo M0 pendiente de reintento: limpiezas por **borrar**
@@ -1357,12 +1366,7 @@ impl<M: MotorBpf> Enforcer<M> {
                 }
                 continue;
             }
-            match self.firewall.unblock(uid, pid) {
-                Ok(()) => {
-                    self.limpiezas_pendientes.remove(&(uid, pid));
-                }
-                Err(e) => errores.push(e),
-            }
+            self.reintentar_unblock_huerfana(uid, pid, &mut errores);
         }
         let fallidos = self.cortes_fallidos_snapshot();
         for ((uid, pid), ident) in fallidos {
