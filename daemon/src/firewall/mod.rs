@@ -1796,6 +1796,27 @@ pub(crate) fn enforcer_falso() -> Enforcer<MotorFalso> {
     Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).expect("adjuntar con el falso"))
 }
 
+/// Un enforcer de mentira con un corte M0 fallido AMBIGUO en cola, para las pruebas
+/// del barrido periódico (#158): el pid 42 sigue marcado bajo 1000 y el `block` de
+/// `(2000, 42)` falló por mapa lleno. El reintento acotado difiere esa entrada (el
+/// pid está marcado bajo otro uid), así que tras él `hay_cortes_fallidos()` sigue
+/// siendo `true` aunque el mapa ya se haya recuperado.
+#[cfg(test)]
+pub(crate) fn enforcer_con_corte_fallido_m0() -> Enforcer<MotorFalso> {
+    let mut e = enforcer_falso();
+    e.block_with_identity(1000, 42, "/usr/bin/app", 111)
+        .expect("marcador viejo");
+    e.firewall.motor.falla_al_insertar = Some(MapError::SyscallError(SyscallError {
+        call: "bpf_map_update_elem",
+        io_error: std::io::Error::from_raw_os_error(libc::E2BIG),
+    }));
+    assert!(e
+        .block_with_identity(2000, 42, "/usr/bin/app", 100)
+        .is_err());
+    assert!(e.hay_cortes_fallidos());
+    e
+}
+
 #[cfg(test)]
 impl<M: MotorBpf> Enforcer<M> {
     /// El motor de mentira por dentro, para que las pruebas lean lo que se le

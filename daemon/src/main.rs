@@ -2213,6 +2213,41 @@ fn service_bus() -> zbus::Result<zbus::connection::Builder<'static>> {
     zbus::connection::Builder::system()
 }
 
+/// El tick M0 del barrido periódico (#158): corre el reintento ACOTADO de
+/// limpiezas pendientes y, si tras él SIGUEN quedando cortes deseados fallidos
+/// —los ambiguos que el reintento difiere— invoca `resync` para re-aplicarlos
+/// con `deseados` sin esperar un evento, cerrando la ventana en que un proceso
+/// vivo quedaría sin cortar con el mapa BPF ya recuperado.
+///
+/// `resync` se llama SIN el candado del enforcer tomado: `resincronizar`
+/// re-adquiere ese candado por su cuenta y sostenerlo aquí sería un deadlock.
+/// La guarda del enforcer sólo vive dentro del `and_then`, que la consume al
+/// devolver el bool, así que ya está soltada cuando se llama a `resync`.
+/// `resync` se inyecta para poder probar justamente eso —que corre con el
+/// candado libre— y que sólo corre cuando quedaron cortes fallidos.
+fn barrido_tick_m0<M: firewall::MotorBpf>(
+    enforcer: &std::sync::Mutex<Option<firewall::Enforcer<M>>>,
+    resync: impl FnOnce(),
+) {
+    let hay_cortes_fallidos = enforcer
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            guard.as_mut().map(|enf| {
+                if enf.hay_pendientes_m0() {
+                    for e in enf.reintentar_pendientes_m0() {
+                        tracing::error!("Cortafuegos (reintento de pendientes M0): {e}");
+                    }
+                }
+                enf.hay_cortes_fallidos()
+            })
+        })
+        .unwrap_or(false);
+    if hay_cortes_fallidos {
+        resync();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -2366,55 +2401,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // (M2, PR-C), y bajar las IPs de dominio vencidas por TTL (PR-B).
                 firewall::resolver::refrescar(&ctx);
                 firewall::dominio::barrer(&ctx, firewall::dominio::ahora_epoch());
-                // Reintentar las limpiezas M0 que quedaron pendientes (un `unblock`
-                // de BPF que falló de verdad, o una clave huérfana por reciclaje de
-                // pid): sin esto el reintento espera a un cambio de switch o a un
-                // exec posterior del pid (#148 parte 2). Es un camino ACOTADO a las
-                // claves huérfanas ya anotadas, NO un resync completo: no barre
-                // `/proc` ni re-deriva el conjunto deseado. Todo bajo el candado del
-                // enforcer; el caso normal es que no haya nada pendiente y el walk
-                // sea trivial. Devuelve si quedan cortes deseados fallidos que el
-                // reintento acotado difirió por ambiguos (ver abajo, #158).
-                let hay_cortes_fallidos = ctx
-                    .enforcer
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| {
-                        guard.as_mut().map(|enf| {
-                            if enf.hay_pendientes_m0() {
-                                for e in enf.reintentar_pendientes_m0() {
-                                    tracing::error!(
-                                        "Cortafuegos (reintento de pendientes M0): {e}"
-                                    );
-                                }
-                            }
-                            enf.hay_cortes_fallidos()
-                        })
-                    })
-                    .unwrap_or(false);
-                // #158: si tras el reintento acotado SIGUEN quedando cortes deseados
-                // fallidos, son los que ese camino difiere por ambiguos —varias
-                // identidades del mismo pid, o un corte activo bajo otra identidad—:
-                // sin `deseados` no puede elegir la encarnación viva, así que los deja
-                // para un reconcile dirigido por evento. Sin este tick, el proceso
-                // vivo queda sin cortar hasta ese evento aunque el mapa BPF ya se haya
-                // recuperado. Un `resincronizar` completo —con `deseados` fresco de
-                // `/proc` y la política viva— re-aplica el corte salteado con la
-                // identidad correcta, cerrando la ventana sin esperar el evento.
-                //
-                // Es seguro correrlo periódicamente desde #154: la guarda de
-                // conservación juzga al pid por su exe ANOTADO (`marked_identities`),
-                // no por el que `/proc` reporta ahora, así que un proceso que borró su
-                // ejecutable en vivo (o un líder multihilo zombie) YA no se cae de
-                // `deseados` y se descorta —el fail-open que motivó el camino acotado
-                // (hallazgo de CodeRabbit en #155) quedó cerrado—. `resincronizar`
-                // toma el candado de barrido y el del enforcer por su cuenta, así que
-                // se llama con el del enforcer ya soltado. Gateado por
-                // `hay_cortes_fallidos` para no barrer `/proc` en el caso normal, en
-                // que el reintento acotado resolvió todo y no quedó nada ambiguo.
-                if hay_cortes_fallidos {
-                    firewall::enrolar::resincronizar(&ctx);
-                }
+                // #158: reintentar las limpiezas M0 pendientes (camino ACOTADO a
+                // las claves huérfanas ya anotadas: no barre `/proc` ni re-deriva
+                // el conjunto deseado) y, si tras él SIGUEN quedando cortes deseados
+                // fallidos —los ambiguos que el reintento difiere—, re-sincronizar
+                // con `deseados` fresco para re-aplicar el corte salteado sin
+                // esperar un evento. Sin este tick, el proceso vivo quedaría sin
+                // cortar con el mapa BPF ya recuperado. Seguro de correr
+                // periódicamente desde #154: la guarda de conservación juzga al pid
+                // por su exe ANOTADO (`marked_identities`), no por `/proc` en vivo,
+                // así que no descorta a un proceso que borró su ejecutable (el
+                // fail-open de #155 quedó cerrado). El `resync` va gateado para no
+                // barrer `/proc` en el caso normal, y se llama con el candado del
+                // enforcer ya soltado —`resincronizar` lo re-adquiere—: ver
+                // `barrido_tick_m0`.
+                barrido_tick_m0(&ctx.enforcer, || firewall::enrolar::resincronizar(&ctx));
             })
             .await;
         }
@@ -6105,109 +6106,35 @@ mod tests_reask {
         assert!(cuerpo.contains("let cambió = policy.record("));
     }
 
-    /// #158: el barrido periódico de 30 s corre un `resincronizar` completo cuando,
-    /// DESPUÉS del reintento acotado de pendientes M0, siguen quedando cortes
-    /// fallidos (los que ese reintento difiere por ambiguos). Va gateado por
-    /// `hay_cortes_fallidos` —no barre `/proc` en el caso normal— y fuera del candado
-    /// del enforcer (`resincronizar` toma los suyos). El bucle vive en `main`, que no
-    /// se puede arrancar en una prueba, así que se vigila en la fuente.
+    /// #158: el tick del barrido corre el `resincronizar` completo cuando, tras el
+    /// reintento acotado, quedan cortes fallidos ambiguos, y lo corre con el candado
+    /// del enforcer LIBRE (`resincronizar` toma los suyos: sostenerlo sería deadlock).
     #[test]
-    fn el_barrido_periodico_resincroniza_si_quedan_cortes_fallidos_tras_el_reintento() {
-        let completa = include_str!("main.rs");
-        let fuente = completa.split("mod tests_reask").next().unwrap();
-        let inicio = fuente
-            .find("let contexto_barrido = contexto.clone();")
-            .expect("el barrido periódico de 30 s");
-        let barrido: String = fuente[inicio..]
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
+    fn el_tick_del_barrido_resincroniza_con_el_candado_libre_si_quedan_cortes_fallidos() {
+        let enforcer = std::sync::Mutex::new(Some(firewall::enforcer_con_corte_fallido_m0()));
+        let mut corrio = false;
+        let mut libre = false;
 
-        let reintento = barrido
-            .find("reintentar_pendientes_m0()")
-            .expect("el reintento acotado sigue corriendo");
-        let consulta = barrido
-            .find("hay_cortes_fallidos()")
-            .expect("el barrido consulta si quedan cortes fallidos");
-        let gate = barrido
-            .find("if hay_cortes_fallidos {")
-            .expect("el resync va gateado por el predicado");
-        let resync = barrido[gate..]
-            .find("firewall::enrolar::resincronizar(&ctx)")
-            .map(|i| i + gate)
-            .expect("el tick llama a resincronizar con el contexto del barrido");
+        barrido_tick_m0(&enforcer, || {
+            corrio = true;
+            libre = enforcer.try_lock().is_ok();
+        });
 
         assert!(
-            reintento < consulta,
-            "el predicado se lee DESPUÉS del reintento acotado"
+            corrio,
+            "quedaban cortes fallidos: el tick debe resincronizar"
         );
-        assert!(
-            consulta < gate && gate < resync,
-            "resincronizar bajo el gate"
-        );
-        // El cuerpo del `if`, por llaves balanceadas: el resync tiene que estar
-        // ADENTRO (no tras un `{}` vacío) y sin ningún candado del enforcer vivo.
-        let abre = gate + "if hay_cortes_fallidos ".len();
-        let mut nivel = 0usize;
-        let mut cierra = None;
-        for (i, c) in barrido[abre..].char_indices() {
-            match c {
-                '{' => nivel += 1,
-                '}' => {
-                    nivel -= 1;
-                    if nivel == 0 {
-                        cierra = Some(abre + i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let cuerpo = &barrido[abre + 1..cierra.expect("el `if` cierra su bloque")];
-        assert!(
-            cuerpo.contains("firewall::enrolar::resincronizar(&ctx)"),
-            "resincronizar corre DENTRO del bloque del gate: {cuerpo:?}"
-        );
-        assert!(
-            !cuerpo.contains(".lock()"),
-            "resincronizar corre fuera del candado del enforcer"
-        );
-        // Ningún guard del enforcer sostenido hasta ahí: el candado se toma una vez,
-        // dentro de la expresión que calcula el predicado (el guard es temporal del
-        // cierre) y no se liga a una variable `guard` que siga viva en el resync.
-        let antes_del_gate = &barrido[consulta..gate];
-        // Y el último `.lock()` previo al gate tiene que haber cerrado todos sus
-        // bloques antes de él: un `if let Ok(guard) = ...lock() { ... if gate {` deja
-        // llaves abiertas y sostendría el guard a través del resync (deadlock).
-        let ultimo_lock = barrido[..gate]
-            .rfind(".lock()")
-            .expect("el candado del predicado");
-        // Todo `.lock()` previo al gate se CONSUME inline, como temporario: tiene que
-        // seguir `.ok()` y enseguida `.and_then(` o `.map(`, de modo que el guard sólo
-        // existe como parámetro del cierre. Cualquier otra forma lo deja ligado a un
-        // binding (`let _g = ...lock().ok();`, `let guard = ...lock()...;`) o a un
-        // `if let`/`match`, y lo sostendría a través del resync (deadlock).
-        for (i, _) in barrido[..gate].match_indices(".lock()") {
-            let sigue: String = barrido[i + ".lock()".len()..]
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .take(15)
-                .collect();
-            assert!(
-                sigue.starts_with(".ok().and_then(") || sigue.starts_with(".ok().map("),
-                "el guard del enforcer debe consumirse inline, sin ligarse a nada: {sigue:?}"
-            );
-        }
-        let abiertas = barrido[ultimo_lock..gate].matches('{').count();
-        let cerradas = barrido[ultimo_lock..gate].matches('}').count();
-        assert_eq!(
-            abiertas, cerradas,
-            "el candado del enforcer sigue vivo al llegar al resync"
-        );
-        assert!(
-            !antes_del_gate.contains("let mut guard") && !antes_del_gate.contains("let guard"),
-            "el guard del enforcer no puede ligarse a una variable viva hasta el resync"
-        );
+        assert!(libre, "el resync corre con el candado del enforcer libre");
+    }
+
+    /// #158: sin cortes fallidos el tick no barre `/proc` (caso normal).
+    #[test]
+    fn el_tick_del_barrido_no_resincroniza_si_no_hay_cortes_fallidos() {
+        let enforcer = std::sync::Mutex::new(Some(firewall::enforcer_falso()));
+        let mut corrio = false;
+
+        barrido_tick_m0(&enforcer, || corrio = true);
+
+        assert!(!corrio, "sin cortes fallidos no hay resync");
     }
 }
