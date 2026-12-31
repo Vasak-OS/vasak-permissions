@@ -1239,11 +1239,7 @@ impl<M: MotorBpf> Enforcer<M> {
         // son deseados son identidades que dejaron de ser el corte de su pid: si
         // `clave(uid, pid)` quedó de una huérfana previa, se borra. Fail-closed: al
         // tener éxito se saca, si falla se deja para el próximo barrido.
-        let fallidos: Vec<((u32, u32), MarkedIdentity)> = self
-            .cortes_fallidos
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
+        let fallidos = self.cortes_fallidos_snapshot();
         for ((uid, pid), ident) in fallidos {
             if deseados.get(&pid).map(|(u, _, _)| *u) == Some(uid) {
                 continue;
@@ -1274,6 +1270,16 @@ impl<M: MotorBpf> Enforcer<M> {
             }
         }
         errores
+    }
+
+    /// Foto de los cortes deseados fallidos ([`Self::cortes_fallidos`]) como `Vec`,
+    /// para recorrerlos mientras el loop muta la tabla por dentro. La comparten
+    /// [`Self::reconcile_with`] y [`Self::reintentar_pendientes_m0`].
+    fn cortes_fallidos_snapshot(&self) -> Vec<((u32, u32), MarkedIdentity)> {
+        self.cortes_fallidos
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
     }
 
     /// Si hay trabajo M0 pendiente de reintento: limpiezas por **borrar**
@@ -1358,11 +1364,7 @@ impl<M: MotorBpf> Enforcer<M> {
                 Err(e) => errores.push(e),
             }
         }
-        let fallidos: Vec<((u32, u32), MarkedIdentity)> = self
-            .cortes_fallidos
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
+        let fallidos = self.cortes_fallidos_snapshot();
         for ((uid, pid), ident) in fallidos {
             // Re-bloquear una identidad de este mismo pid pudo mover a
             // `limpiezas_pendientes` sus cortes fallidos obsoletos (ver
