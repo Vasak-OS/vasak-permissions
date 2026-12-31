@@ -1296,11 +1296,24 @@ impl<M: MotorBpf> Enforcer<M> {
             if vive(pid) && !reciclado && still_cut(uid, &ident.exe) {
                 continue;
             }
+            // La guarda ya rechazó esta identidad (muerta, reciclada o liberada por la
+            // política): su clave BPF debe BORRARSE, no volver a aplicarse. Si el
+            // borrado falla con un error REAL —la clave ausente cuenta como éxito,
+            // porque el `block` nunca entró—, se mueve a `limpiezas_pendientes` (la
+            // cola de SÓLO borrado) y se la saca de `cortes_fallidos`. Dejarla acá
+            // haría que el reintento acotado la RE-BLOQUEE, aplicando una denegación
+            // obsoleta sobre un proceso que la política ya liberó (over-block, hallazgo
+            // de CodeRabbit en #162). Es la dirección de reintento que
+            // `limpiar`→`anotar_cortes_obsoletos` conservaba antes de partir `limpiar`.
             match self.firewall.unblock(uid, pid) {
                 Ok(()) => {
                     self.cortes_fallidos.remove(&(uid, pid));
                 }
-                Err(e) => errores.push(e),
+                Err(e) => {
+                    self.cortes_fallidos.remove(&(uid, pid));
+                    self.limpiezas_pendientes.insert((uid, pid));
+                    errores.push(e);
+                }
             }
         }
         errores
@@ -4064,6 +4077,31 @@ mod tests {
         assert!(errores.is_empty(), "{errores:?}");
         assert!(!e.hay_cortes_fallidos(), "política liberó: se drena");
         assert!(e.motor().quitados.contains(&clave(2000, 42)));
+    }
+
+    /// Hallazgo de CodeRabbit en #162: si la guarda RECHAZA la entrada (la política
+    /// la liberó) pero el `unblock` falla de verdad, la entrada pasa a la cola de
+    /// SÓLO BORRADO, no se queda en la de re-bloqueo; si no, el reintento acotado
+    /// re-aplicaría una denegación que la política ya levantó.
+    #[test]
+    fn el_corte_liberado_cuyo_borrado_falla_no_se_re_bloquea_en_el_reintento() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+        e.firewall.motor.falla_al_quitar = Some(error_borrado_real());
+
+        let errores = e.reconcile_with(&HashMap::new(), |p| p == 42, |_| Some(START), |_, _| false);
+
+        assert!(!errores.is_empty(), "el error real del borrado sube");
+        assert_eq!(e.cortes_fallidos(), 0, "salió de la cola de re-bloqueo");
+        assert_eq!(e.limpiezas_pendientes(), 1, "entró a la de sólo borrado");
+
+        // El borrado ya funciona: el reintento sólo borra, no vuelve a cortar.
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            !e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "no se re-bloquea lo que la política liberó"
+        );
+        assert_eq!(e.limpiezas_pendientes(), 0, "el borrado se completó");
     }
 
     /// Escenario B: el reintento acotado re-marca con la identidad REAL guardada,
