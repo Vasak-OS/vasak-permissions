@@ -2371,20 +2371,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // pid): sin esto el reintento espera a un cambio de switch o a un
                 // exec posterior del pid (#148 parte 2). Es un camino ACOTADO a las
                 // claves huérfanas ya anotadas, NO un resync completo: no barre
-                // `/proc` ni re-deriva el conjunto deseado, así que no puede bajar el
-                // corte de un proceso ajeno —p.ej. uno que borró su ejecutable en
-                // vivo y dejó de resolver contra la política, que un resync completo
-                // sacaría de `deseados` y descortaría (fail-open, hallazgo de
-                // CodeRabbit en #155)—. Todo bajo el candado del enforcer; el caso
-                // normal es que no haya nada pendiente y el walk sea trivial.
-                if let Ok(mut guard) = ctx.enforcer.lock() {
-                    if let Some(enf) = guard.as_mut() {
-                        if enf.hay_pendientes_m0() {
-                            for e in enf.reintentar_pendientes_m0() {
-                                tracing::error!("Cortafuegos (reintento de pendientes M0): {e}");
+                // `/proc` ni re-deriva el conjunto deseado. Todo bajo el candado del
+                // enforcer; el caso normal es que no haya nada pendiente y el walk
+                // sea trivial. Devuelve si quedan cortes deseados fallidos que el
+                // reintento acotado difirió por ambiguos (ver abajo, #158).
+                let hay_cortes_fallidos = ctx
+                    .enforcer
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        guard.as_mut().map(|enf| {
+                            if enf.hay_pendientes_m0() {
+                                for e in enf.reintentar_pendientes_m0() {
+                                    tracing::error!(
+                                        "Cortafuegos (reintento de pendientes M0): {e}"
+                                    );
+                                }
                             }
-                        }
-                    }
+                            enf.hay_cortes_fallidos()
+                        })
+                    })
+                    .unwrap_or(false);
+                // #158: si tras el reintento acotado SIGUEN quedando cortes deseados
+                // fallidos, son los que ese camino difiere por ambiguos —varias
+                // identidades del mismo pid, o un corte activo bajo otra identidad—:
+                // sin `deseados` no puede elegir la encarnación viva, así que los deja
+                // para un reconcile dirigido por evento. Sin este tick, el proceso
+                // vivo queda sin cortar hasta ese evento aunque el mapa BPF ya se haya
+                // recuperado. Un `resincronizar` completo —con `deseados` fresco de
+                // `/proc` y la política viva— re-aplica el corte salteado con la
+                // identidad correcta, cerrando la ventana sin esperar el evento.
+                //
+                // Es seguro correrlo periódicamente desde #154: la guarda de
+                // conservación juzga al pid por su exe ANOTADO (`marked_identities`),
+                // no por el que `/proc` reporta ahora, así que un proceso que borró su
+                // ejecutable en vivo (o un líder multihilo zombie) YA no se cae de
+                // `deseados` y se descorta —el fail-open que motivó el camino acotado
+                // (hallazgo de CodeRabbit en #155) quedó cerrado—. `resincronizar`
+                // toma el candado de barrido y el del enforcer por su cuenta, así que
+                // se llama con el del enforcer ya soltado. Gateado por
+                // `hay_cortes_fallidos` para no barrer `/proc` en el caso normal, en
+                // que el reintento acotado resolvió todo y no quedó nada ambiguo.
+                if hay_cortes_fallidos {
+                    firewall::enrolar::resincronizar(&ctx);
                 }
             })
             .await;
@@ -6074,5 +6103,54 @@ mod tests_reask {
         );
         assert!(gate < aviso, "avisar_cambio corre fuera del gate `cambió`");
         assert!(cuerpo.contains("let cambió = policy.record("));
+    }
+
+    /// #158: el barrido periódico de 30 s corre un `resincronizar` completo cuando,
+    /// DESPUÉS del reintento acotado de pendientes M0, siguen quedando cortes
+    /// fallidos (los que ese reintento difiere por ambiguos). Va gateado por
+    /// `hay_cortes_fallidos` —no barre `/proc` en el caso normal— y fuera del candado
+    /// del enforcer (`resincronizar` toma los suyos). El bucle vive en `main`, que no
+    /// se puede arrancar en una prueba, así que se vigila en la fuente.
+    #[test]
+    fn el_barrido_periodico_resincroniza_si_quedan_cortes_fallidos_tras_el_reintento() {
+        let completa = include_str!("main.rs");
+        let fuente = completa.split("mod tests_reask").next().unwrap();
+        let inicio = fuente
+            .find("let contexto_barrido = contexto.clone();")
+            .expect("el barrido periódico de 30 s");
+        let barrido: String = fuente[inicio..]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let reintento = barrido
+            .find("reintentar_pendientes_m0()")
+            .expect("el reintento acotado sigue corriendo");
+        let consulta = barrido
+            .find("hay_cortes_fallidos()")
+            .expect("el barrido consulta si quedan cortes fallidos");
+        let gate = barrido
+            .find("if hay_cortes_fallidos {")
+            .expect("el resync va gateado por el predicado");
+        let resync = barrido[gate..]
+            .find("firewall::enrolar::resincronizar(&ctx)")
+            .map(|i| i + gate)
+            .expect("el tick llama a resincronizar con el contexto del barrido");
+
+        assert!(
+            reintento < consulta,
+            "el predicado se lee DESPUÉS del reintento acotado"
+        );
+        assert!(
+            consulta < gate && gate < resync,
+            "resincronizar bajo el gate"
+        );
+        // Dentro del gate sólo está el resync: el candado del enforcer ya se soltó.
+        let en_el_gate = &barrido[gate..resync];
+        assert!(
+            !en_el_gate.contains("enforcer.lock()"),
+            "resincronizar corre fuera del candado del enforcer"
+        );
     }
 }

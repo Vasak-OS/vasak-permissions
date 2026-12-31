@@ -1244,6 +1244,19 @@ impl<M: MotorBpf> Enforcer<M> {
         !self.limpiezas_pendientes.is_empty() || !self.cortes_fallidos.is_empty()
     }
 
+    /// Si quedan cortes deseados cuyo `block` **falló** ([`Self::cortes_fallidos`]).
+    /// El barrido periódico la consulta **después** de correr
+    /// [`Self::reintentar_pendientes_m0`]: si todavía hay entradas, son las que el
+    /// reintento acotado **difiere** por ambiguas —varias identidades del mismo pid,
+    /// o un corte activo bajo otra identidad— porque sin `deseados` no puede elegir
+    /// la viva. Un `resincronizar` completo, que sí tiene `deseados`, las re-aplica
+    /// con la identidad correcta cuando el mapa BPF se recupera, sin esperar un
+    /// evento de reconcile (#158). Las limpiezas pendientes no entran acá: el
+    /// reintento acotado las resuelve sola, sin necesidad de barrer `/proc`.
+    pub fn hay_cortes_fallidos(&self) -> bool {
+        !self.cortes_fallidos.is_empty()
+    }
+
     /// Reintenta **sólo** el trabajo M0 pendiente —sin reconstruir el conjunto
     /// deseado ni barrer `/proc`—: borra las limpiezas pendientes y re-aplica los
     /// cortes deseados cuyo `block` había fallado. Es el camino que corre el barrido
@@ -3670,6 +3683,118 @@ mod tests {
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.marcados(), 1);
         assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    // ── #158: tick periódico de reconcile para cortes fallidos ambiguos ────────
+
+    /// #158: el predicado que gobierna el tick periódico. Es `false` sin cortes
+    /// fallidos (no se barre `/proc` de gusto), `true` cuando un `block` falló por
+    /// mapa lleno, y `false` otra vez cuando el corte se re-aplicó.
+    #[test]
+    fn hay_cortes_fallidos_sigue_al_corte_deseado_que_no_entro_al_mapa() {
+        let mut e = enforcer_falso();
+        assert!(!e.hay_cortes_fallidos(), "sin cortes fallidos no hay tick");
+
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(2000, 42).is_err());
+        assert!(e.hay_cortes_fallidos(), "el block falló por mapa lleno");
+
+        // El mapa se recuperó: el reintento re-aplica el corte inequívoco.
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(!e.hay_cortes_fallidos(), "el corte ya está aplicado");
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+    }
+
+    /// Arma el escenario de #158: el pid 42 quedó marcado bajo 1000 (proceso que
+    /// salió sin su `Exit`), el kernel lo reciclo para uno de uid 2000 y su `block`
+    /// falló por mapa lleno, así que `(2000, 42)` está en `cortes_fallidos`.
+    fn enforcer_con_corte_ambiguo_del_pid_42() -> Enforcer<MotorFalso> {
+        let mut e = enforcer_falso();
+        e.block_with_identity(1000, 42, APP, START)
+            .expect("marcador viejo");
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(2000, 42).is_err(), "mapa lleno");
+        assert_eq!(e.marcados.get(&42), Some(&1000));
+        assert_eq!(e.cortes_fallidos(), 1);
+        e
+    }
+
+    /// #158 (a): con el mapa ya recuperado, el reintento acotado DIFIERE el corte
+    /// ambiguo —el pid sigue marcado bajo otro uid—: no pisa nada, y por eso
+    /// `hay_cortes_fallidos` sigue en `true` y el tick periódico tiene trabajo.
+    #[test]
+    fn el_reintento_acotado_difiere_el_corte_ambiguo_y_el_tick_lo_ve_pendiente() {
+        let mut e = enforcer_con_corte_ambiguo_del_pid_42();
+        let insertados_antes = e.motor().insertados.len();
+
+        let errores = e.reintentar_pendientes_m0();
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.cortes_fallidos(), 1, "el corte ambiguo sigue pendiente");
+        assert!(e.hay_cortes_fallidos(), "el tick periódico debe dispararse");
+        assert_eq!(e.marcados.get(&42), Some(&1000), "no se pisa el marcador");
+        assert_eq!(e.motor().insertados.len(), insertados_antes);
+        assert!(!e.motor().insertados.contains(&(clave(2000, 42), DENY)));
+    }
+
+    /// #158 (b): lo que hace el tick, un reconcile con `deseados` fresco, re-aplica
+    /// el corte de la identidad viva (2000), limpia el fallido y borra la clave del
+    /// dueño viejo (1000) para que no quede cortando de más.
+    #[test]
+    fn el_reconcile_del_tick_reaplica_el_corte_salteado_con_la_identidad_viva() {
+        let mut e = enforcer_con_corte_ambiguo_del_pid_42();
+
+        let errores = e.reconcile_with(
+            &deseado(42, 2000, APP),
+            |p| p == 42,
+            |_| Some(START),
+            |_, _| false,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "el corte de 2000 se aplicó: {:?}",
+            e.motor().insertados
+        );
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+        assert!(!e.hay_cortes_fallidos());
+        assert!(
+            e.motor().quitados.contains(&clave(1000, 42)),
+            "la clave vieja se baja: {:?}",
+            e.motor().quitados
+        );
+        assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 0));
+    }
+
+    /// #158, espejo (seguridad): el corte vivo-deseado es el de 1000 (marcado) y la
+    /// entrada fallida `(2000, 42)` es la stale. El reconcile del tick CONSERVA el
+    /// corte de 1000 —no lo baja ni lo re-marca con 2000— y drena la stale.
+    #[test]
+    fn el_reconcile_del_tick_no_pisa_el_corte_vivo_cuando_la_fallida_es_la_vieja() {
+        let mut e = enforcer_con_corte_ambiguo_del_pid_42();
+
+        let errores = e.reconcile_with(
+            &deseado(42, 1000, APP),
+            |p| p == 42,
+            |_| Some(START),
+            |_, _| true,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados.get(&42), Some(&1000), "el corte vivo sigue");
+        assert!(
+            !e.motor().quitados.contains(&clave(1000, 42)),
+            "no se baja el corte vivo: {:?}",
+            e.motor().quitados
+        );
+        assert!(
+            !e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "no se re-marca con la identidad vieja: {:?}",
+            e.motor().insertados
+        );
+        assert!(!e.hay_cortes_fallidos(), "la fallida stale se drena");
     }
 
     // ── #154 F2: reciclaje del pid (starttime) ─────────────────────────────────
