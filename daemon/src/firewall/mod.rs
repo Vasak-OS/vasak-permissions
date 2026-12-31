@@ -60,7 +60,7 @@ pub mod mapa;
 pub mod registro;
 pub mod resolver;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 
 use aya::maps::{HashMap as BpfHashMap, MapError};
@@ -493,7 +493,15 @@ pub struct Enforcer<M: MotorBpf = MotorAya> {
     /// Fail-closed: mientras una identidad siga acá se la re-corta, nunca se la deja
     /// pasar. [`Self::reconciliar`] la saca —y borra su clave— cuando deja de ser
     /// deseada.
-    cortes_fallidos: BTreeSet<(u32, u32)>,
+    ///
+    /// Lleva la identidad ([`MarkedIdentity`]: exe + starttime) con que se intentó el
+    /// corte, igual que [`Self::marked_identities`]. El reintento la usa para re-marcar
+    /// con la identidad real en vez de un placeholder vacío, y el barrido por evento la
+    /// usa para no descartar el corte de un proceso **vivo** cuyo exe ANOTADO la
+    /// política todavía corta pero cuyo `/proc/PID/exe` dejó de resolver (ilegible,
+    /// borrado o renombrado): sin la identidad, ese corte deseado se perdería al tratar
+    /// la entrada como obsoleta —fail-open— (#158, hallazgo de CodeRabbit en #162).
+    cortes_fallidos: BTreeMap<(u32, u32), MarkedIdentity>,
     /// Los pids enrolados por una regla de dominio (M2) y las IPs que les tenemos
     /// cortadas ahora mismo en `DOMAIN_BLOCKED`. Es el espejo en userspace del
     /// mapa BPF: hace falta para quitar las entradas al salir el pid (su `/proc`
@@ -525,7 +533,7 @@ impl<M: MotorBpf> Enforcer<M> {
             marcados: HashMap::new(),
             marked_identities: HashMap::new(),
             limpiezas_pendientes: BTreeSet::new(),
-            cortes_fallidos: BTreeSet::new(),
+            cortes_fallidos: BTreeMap::new(),
             dominio: HashMap::new(),
             resolvedores: HashSet::new(),
             forzar_dns: false,
@@ -594,7 +602,17 @@ impl<M: MotorBpf> Enforcer<M> {
     ) -> Result<(), String> {
         self.limpiezas_pendientes.remove(&(uid, pid));
         if let Err(e) = self.firewall.block(uid, pid) {
-            self.cortes_fallidos.insert((uid, pid));
+            // Se guarda la identidad con que se intentó el corte (no sólo `(uid, pid)`):
+            // el reintento re-marca con ella en vez de un placeholder vacío, y el
+            // barrido por evento la usa para no descartar un corte deseado vivo cuyo
+            // exe dejó de resolver (#158).
+            self.cortes_fallidos.insert(
+                (uid, pid),
+                MarkedIdentity {
+                    exe: exe.to_owned(),
+                    start_time,
+                },
+            );
             return Err(e);
         }
         self.cortes_fallidos.remove(&(uid, pid));
@@ -636,7 +654,7 @@ impl<M: MotorBpf> Enforcer<M> {
     fn anotar_cortes_obsoletos(&mut self, pid: u32, vigente: Option<u32>) {
         let obsoletos: Vec<(u32, u32)> = self
             .cortes_fallidos
-            .iter()
+            .keys()
             .copied()
             .filter(|&(uid, p)| p == pid && Some(uid) != vigente)
             .collect();
@@ -665,8 +683,41 @@ impl<M: MotorBpf> Enforcer<M> {
         // El pid sale: ningún uid es ya su corte deseado, así que sus cortes
         // fallidos (si los hubiera) quedan obsoletos y se pasan a borrar, para que
         // un reciclaje posterior del pid no los re-bloquee sobre otro proceso
-        // (fail-open, ver `anotar_cortes_obsoletos`).
+        // (fail-open, ver `anotar_cortes_obsoletos`). Esto es correcto SÓLO cuando
+        // consta que el pid salió —el evento `Exit`— o que su política cambió —un
+        // `exec` hacia un binario no cortado—: en ambos el corte deseado realmente
+        // dejó de existir. El barrido NO tiene esa certeza (un pid vivo puede
+        // haberse caído de la foto porque su exe dejó de resolver), así que usa
+        // [`Self::limpiar_capas`], que no drena, y deja la tabla al loop guardado de
+        // `cortes_fallidos` de [`Self::reconcile_with`] (#162).
         self.anotar_cortes_obsoletos(pid, None);
+        self.limpiar_capas(pid)
+    }
+
+    /// Baja las dos capas de corte de un pid —el dominio M2 (IPs + forzado del
+    /// resolvedor) y el kill-switch M0— **sin** drenar sus cortes deseados fallidos
+    /// ([`Self::cortes_fallidos`]). Es el cuerpo que comparten [`Self::limpiar`] (que
+    /// antes drena, para el evento `Exit`/`exec`) y el loop de **sobrantes** de
+    /// [`Self::reconcile_with`].
+    ///
+    /// # Por qué el barrido no drena acá (#162)
+    ///
+    /// Un sobrante del barrido es un pid marcado/enrolado que no está en `deseados`.
+    /// Que falte de la foto NO prueba que su corte deseado se haya ido: su
+    /// `/proc/PID/exe` pudo dejar de resolver —ilegible (zombie), borrado o
+    /// renombrado— y así caerse de ella aunque el proceso siga vivo y la política lo
+    /// siga cortando (el caso de evasión por borrado del exe de #154). Si ese pid
+    /// cargaba un corte fallido con la identidad VIVA (su `block` no entró por mapa
+    /// lleno) y además quedó un marcador STALE suyo bajo otro uid, drenar acá —como
+    /// hace `limpiar` vía `anotar_cortes_obsoletos(pid, None)`— borraría ese corte
+    /// deseado del proceso vivo denegado antes de que el loop de `cortes_fallidos` lo
+    /// evalúe: y como `unblock` de una clave ausente cuenta como éxito, se perdería
+    /// para siempre (fail-open, hallazgo de CodeRabbit en #162). El loop de
+    /// `cortes_fallidos` de `reconcile_with` ya juzga cada entrada con la guarda de
+    /// vivo-denegado (liveness fresca + reciclaje por starttime + exe anotado
+    /// `still_cut`), así que es la única autoridad sobre esa tabla en el barrido:
+    /// conserva la del proceso vivo y drena la del muerto, reciclado o liberado.
+    fn limpiar_capas(&mut self, pid: u32) -> Result<(), String> {
         if let Some(dom) = self.dominio.remove(&pid) {
             let pid_key = clave(dom.uid, pid);
             for ip in dom.ips {
@@ -1172,13 +1223,19 @@ impl<M: MotorBpf> Enforcer<M> {
             // si se comparara el ejecutable (fail-open). El costo es que un pid
             // reciclado mientras tanto conserva un dominio ajeno (fail-closed) hasta
             // su exec. Un candidato sin enrolado de dominio (sólo marcado) no tiene
-            // M2 que conservar, así que `limpiar` y `desmarcar_kill_switch` hacen lo
-            // mismo y se usa `limpiar`.
+            // M2 que conservar, así que `limpiar_capas` y `desmarcar_kill_switch`
+            // hacen lo mismo y se usa `limpiar_capas`.
+            //
+            // Las dos variantes bajan las capas SIN drenar `cortes_fallidos`: en el
+            // barrido, esa tabla la gobierna sólo el loop guardado de más abajo, que
+            // conserva el corte fallido de un proceso vivo denegado aunque se haya
+            // caído de la foto (#162). `limpiar` —que sí drena— es del evento
+            // `Exit`/`exec`, donde consta que el corte deseado se fue.
             let conservar_m2 = self.dominio.contains_key(&pid) && vive(pid);
             let resultado = if conservar_m2 {
                 self.desmarcar_kill_switch(pid)
             } else {
-                self.limpiar(pid)
+                self.limpiar_capas(pid)
             };
             if let Err(e) = resultado {
                 errores.push(e);
@@ -1207,12 +1264,7 @@ impl<M: MotorBpf> Enforcer<M> {
             // borrar su clave BPF por identidad completa. Al tener éxito (ENOENT
             // incluido) se saca; si falla, se deja para el próximo barrido
             // (fail-closed).
-            match self.firewall.unblock(uid, pid) {
-                Ok(()) => {
-                    self.limpiezas_pendientes.remove(&(uid, pid));
-                }
-                Err(e) => errores.push(e),
-            }
+            self.reintentar_unblock_huerfana(uid, pid, &mut errores);
         }
 
         // Cortes deseados cuyo `block` falló (#148/#155). El loop de deseados de
@@ -1221,19 +1273,74 @@ impl<M: MotorBpf> Enforcer<M> {
         // son deseados son identidades que dejaron de ser el corte de su pid: si
         // `clave(uid, pid)` quedó de una huérfana previa, se borra. Fail-closed: al
         // tener éxito se saca, si falla se deja para el próximo barrido.
-        let fallidos: Vec<(u32, u32)> = self.cortes_fallidos.iter().copied().collect();
-        for (uid, pid) in fallidos {
+        let fallidos = self.cortes_fallidos_snapshot();
+        for ((uid, pid), ident) in fallidos {
             if deseados.get(&pid).map(|(u, _, _)| *u) == Some(uid) {
                 continue;
             }
+            // #158 — fail-closed: NO descartar el corte fallido de un proceso que
+            // SIGUE VIVO y cuyo exe ANOTADO la política todavía corta. Que no esté en
+            // `deseados` no prueba que se lo haya liberado: su `/proc/PID/exe` pudo
+            // dejar de resolver —ilegible (zombie), borrado (` (deleted)`) o
+            // renombrado— y así caerse de la foto aunque la política lo siga cortando.
+            // Descartarlo acá borraría su seguimiento y, como `unblock` de una clave
+            // ausente cuenta como éxito (el `block` nunca entró), el corte deseado de
+            // un proceso vivo denegado se perdería para siempre (fail-open, hallazgo de
+            // CodeRabbit en #162). Se juzga por el exe ANOTADO —igual que la guarda de
+            // sobrantes de #154— con la liveness fresca y la detección de reciclaje por
+            // starttime: un pid muerto, reciclado, o cuyo exe anotado dejó de estar
+            // cortado (el usuario apagó el switch) SÍ se drena. `arranque == 0` nunca
+            // prueba reciclaje (placeholder de un reintento viejo): conserva.
+            let reciclado = ident.start_time != 0
+                && matches!(start_time_of(pid), Some(vivo) if vivo != ident.start_time);
+            if vive(pid) && !reciclado && still_cut(uid, &ident.exe) {
+                continue;
+            }
+            // La guarda ya rechazó esta identidad (muerta, reciclada o liberada por la
+            // política): su clave BPF debe BORRARSE, no volver a aplicarse. Si el
+            // borrado falla con un error REAL —la clave ausente cuenta como éxito,
+            // porque el `block` nunca entró—, se mueve a `limpiezas_pendientes` (la
+            // cola de SÓLO borrado) y se la saca de `cortes_fallidos`. Dejarla acá
+            // haría que el reintento acotado la RE-BLOQUEE, aplicando una denegación
+            // obsoleta sobre un proceso que la política ya liberó (over-block, hallazgo
+            // de CodeRabbit en #162). Es la dirección de reintento que
+            // `limpiar`→`anotar_cortes_obsoletos` conservaba antes de partir `limpiar`.
             match self.firewall.unblock(uid, pid) {
                 Ok(()) => {
                     self.cortes_fallidos.remove(&(uid, pid));
                 }
-                Err(e) => errores.push(e),
+                Err(e) => {
+                    self.cortes_fallidos.remove(&(uid, pid));
+                    self.limpiezas_pendientes.insert((uid, pid));
+                    errores.push(e);
+                }
             }
         }
         errores
+    }
+
+    /// Foto de los cortes deseados fallidos ([`Self::cortes_fallidos`]) como `Vec`,
+    /// para recorrerlos mientras el loop muta la tabla por dentro. La comparten
+    /// [`Self::reconcile_with`] y [`Self::reintentar_pendientes_m0`].
+    fn cortes_fallidos_snapshot(&self) -> Vec<((u32, u32), MarkedIdentity)> {
+        self.cortes_fallidos
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
+    }
+
+    /// Reintenta borrar la clave BPF de una limpieza M0 huérfana `(uid, pid)` —su
+    /// pid está libre o re-bloqueado bajo otro uid—. Al tener éxito (ENOENT
+    /// incluido) la saca de pendientes; si falla, la deja para el próximo barrido
+    /// (fail-closed). La comparten [`Self::reconcile_with`] y
+    /// [`Self::reintentar_pendientes_m0`].
+    fn reintentar_unblock_huerfana(&mut self, uid: u32, pid: u32, errores: &mut Vec<String>) {
+        match self.firewall.unblock(uid, pid) {
+            Ok(()) => {
+                self.limpiezas_pendientes.remove(&(uid, pid));
+            }
+            Err(e) => errores.push(e),
+        }
     }
 
     /// Si hay trabajo M0 pendiente de reintento: limpiezas por **borrar**
@@ -1242,6 +1349,19 @@ impl<M: MotorBpf> Enforcer<M> {
     /// sólo cuando hace falta (#148).
     pub fn hay_pendientes_m0(&self) -> bool {
         !self.limpiezas_pendientes.is_empty() || !self.cortes_fallidos.is_empty()
+    }
+
+    /// Si quedan cortes deseados cuyo `block` **falló** ([`Self::cortes_fallidos`]).
+    /// El barrido periódico la consulta **después** de correr
+    /// [`Self::reintentar_pendientes_m0`]: si todavía hay entradas, son las que el
+    /// reintento acotado **difiere** por ambiguas —varias identidades del mismo pid,
+    /// o un corte activo bajo otra identidad— porque sin `deseados` no puede elegir
+    /// la viva. Un `resincronizar` completo, que sí tiene `deseados`, las re-aplica
+    /// con la identidad correcta cuando el mapa BPF se recupera, sin esperar un
+    /// evento de reconcile (#158). Las limpiezas pendientes no entran acá: el
+    /// reintento acotado las resuelve sola, sin necesidad de barrer `/proc`.
+    pub fn hay_cortes_fallidos(&self) -> bool {
+        !self.cortes_fallidos.is_empty()
     }
 
     /// Reintenta **sólo** el trabajo M0 pendiente —sin reconstruir el conjunto
@@ -1298,20 +1418,15 @@ impl<M: MotorBpf> Enforcer<M> {
                 }
                 continue;
             }
-            match self.firewall.unblock(uid, pid) {
-                Ok(()) => {
-                    self.limpiezas_pendientes.remove(&(uid, pid));
-                }
-                Err(e) => errores.push(e),
-            }
+            self.reintentar_unblock_huerfana(uid, pid, &mut errores);
         }
-        let fallidos: Vec<(u32, u32)> = self.cortes_fallidos.iter().copied().collect();
-        for (uid, pid) in fallidos {
+        let fallidos = self.cortes_fallidos_snapshot();
+        for ((uid, pid), ident) in fallidos {
             // Re-bloquear una identidad de este mismo pid pudo mover a
             // `limpiezas_pendientes` sus cortes fallidos obsoletos (ver
             // `anotar_cortes_obsoletos`): si ya no está acá, se procesa en su tabla,
             // no se re-bloquea desde el snapshot viejo.
-            if !self.cortes_fallidos.contains(&(uid, pid)) {
+            if !self.cortes_fallidos.contains_key(&(uid, pid)) {
                 continue;
             }
             if self.marcados.get(&pid) == Some(&uid) {
@@ -1327,11 +1442,17 @@ impl<M: MotorBpf> Enforcer<M> {
             // re-bloquear la de menor uid manda la otra a borrar). Esos quedan para
             // `reconciliar`, que sí tiene `deseados` para elegir la identidad correcta
             // y drenar las obsoletas.
-            let entradas_del_pid = self.cortes_fallidos.iter().filter(|e| e.1 == pid).count();
+            let entradas_del_pid = self.cortes_fallidos.keys().filter(|e| e.1 == pid).count();
             if self.marcados.contains_key(&pid) || entradas_del_pid > 1 {
                 continue;
             }
-            if let Err(e) = self.bloquear(uid, pid) {
+            // Re-marca con la identidad REAL con que se intentó el corte (guardada en
+            // `cortes_fallidos`), no con un placeholder vacío: así, si este pid cae
+            // después en el escenario de exe ilegible, la guarda de conservación de
+            // sobrantes (#154) lo reconoce por su exe anotado y no le baja el M0
+            // (fail-open, hallazgo de CodeRabbit en #162). El `exe` vacío sólo queda
+            // para un reintento sin identidad (p.ej. una huérfana de pruebas).
+            if let Err(e) = self.block_with_identity(uid, pid, &ident.exe, ident.start_time) {
                 errores.push(e);
             }
         }
@@ -1731,6 +1852,27 @@ impl MotorBpf for MotorFalso {
 #[cfg(test)]
 pub(crate) fn enforcer_falso() -> Enforcer<MotorFalso> {
     Enforcer::nuevo(Firewall::con_motor(MotorFalso::default()).expect("adjuntar con el falso"))
+}
+
+/// Un enforcer de mentira con un corte M0 fallido AMBIGUO en cola, para las pruebas
+/// del barrido periódico (#158): el pid 42 sigue marcado bajo 1000 y el `block` de
+/// `(2000, 42)` falló por mapa lleno. El reintento acotado difiere esa entrada (el
+/// pid está marcado bajo otro uid), así que tras él `hay_cortes_fallidos()` sigue
+/// siendo `true` aunque el mapa ya se haya recuperado.
+#[cfg(test)]
+pub(crate) fn enforcer_con_corte_fallido_m0() -> Enforcer<MotorFalso> {
+    let mut e = enforcer_falso();
+    e.block_with_identity(1000, 42, "/usr/bin/app", 111)
+        .expect("marcador viejo");
+    e.firewall.motor.falla_al_insertar = Some(MapError::SyscallError(SyscallError {
+        call: "bpf_map_update_elem",
+        io_error: std::io::Error::from_raw_os_error(libc::E2BIG),
+    }));
+    assert!(e
+        .block_with_identity(2000, 42, "/usr/bin/app", 100)
+        .is_err());
+    assert!(e.hay_cortes_fallidos());
+    e
 }
 
 #[cfg(test)]
@@ -3670,6 +3812,314 @@ mod tests {
         assert!(errores.is_empty(), "{errores:?}");
         assert_eq!(e.marcados(), 1);
         assert!(e.motor().quitados.is_empty(), "{:?}", e.motor().quitados);
+    }
+
+    // ── #158: tick periódico de reconcile para cortes fallidos ambiguos ────────
+
+    /// #158: el predicado que gobierna el tick periódico. Es `false` sin cortes
+    /// fallidos (no se barre `/proc` de gusto), `true` cuando un `block` falló por
+    /// mapa lleno, y `false` otra vez cuando el corte se re-aplicó.
+    #[test]
+    fn hay_cortes_fallidos_sigue_al_corte_deseado_que_no_entro_al_mapa() {
+        let mut e = enforcer_falso();
+        assert!(!e.hay_cortes_fallidos(), "sin cortes fallidos no hay tick");
+
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.bloquear(2000, 42).is_err());
+        assert!(e.hay_cortes_fallidos(), "el block falló por mapa lleno");
+
+        // El mapa se recuperó: el reintento re-aplica el corte inequívoco.
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(!e.hay_cortes_fallidos(), "el corte ya está aplicado");
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+    }
+
+    /// Starttime de la encarnación VIEJA del pid 42 (la de uid 2000): distinto del
+    /// `START` del proceso vivo, así el reciclaje del pid es detectable.
+    const START_VIEJO: u64 = 100;
+
+    /// Arma el escenario de #158: el pid 42 quedó marcado bajo 1000 (proceso que
+    /// salió sin su `Exit`), el kernel lo reciclo para uno de uid 2000 y su `block`
+    /// falló por mapa lleno, así que `(2000, 42)` está en `cortes_fallidos`. Como en
+    /// producción, la entrada fallida lleva la identidad REAL con que se intentó el
+    /// corte (exe + starttime de la encarnación 2000, `START_VIEJO`), no una vacía.
+    fn enforcer_con_corte_ambiguo_del_pid_42() -> Enforcer<MotorFalso> {
+        let mut e = enforcer_falso();
+        e.block_with_identity(1000, 42, APP, START)
+            .expect("marcador viejo");
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(
+            e.block_with_identity(2000, 42, APP, START_VIEJO).is_err(),
+            "mapa lleno"
+        );
+        assert_eq!(e.marcados.get(&42), Some(&1000));
+        assert_eq!(e.cortes_fallidos(), 1);
+        e
+    }
+
+    /// #158 (a): con el mapa ya recuperado, el reintento acotado DIFIERE el corte
+    /// ambiguo —el pid sigue marcado bajo otro uid—: no pisa nada, y por eso
+    /// `hay_cortes_fallidos` sigue en `true` y el tick periódico tiene trabajo.
+    #[test]
+    fn el_reintento_acotado_difiere_el_corte_ambiguo_y_el_tick_lo_ve_pendiente() {
+        let mut e = enforcer_con_corte_ambiguo_del_pid_42();
+        let insertados_antes = e.motor().insertados.len();
+
+        let errores = e.reintentar_pendientes_m0();
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.cortes_fallidos(), 1, "el corte ambiguo sigue pendiente");
+        assert!(e.hay_cortes_fallidos(), "el tick periódico debe dispararse");
+        assert_eq!(e.marcados.get(&42), Some(&1000), "no se pisa el marcador");
+        assert_eq!(e.motor().insertados.len(), insertados_antes);
+        assert!(!e.motor().insertados.contains(&(clave(2000, 42), DENY)));
+    }
+
+    /// #158 (b): lo que hace el tick, un reconcile con `deseados` fresco, re-aplica
+    /// el corte de la identidad viva (2000), limpia el fallido y borra la clave del
+    /// dueño viejo (1000) para que no quede cortando de más.
+    #[test]
+    fn el_reconcile_del_tick_reaplica_el_corte_salteado_con_la_identidad_viva() {
+        let mut e = enforcer_con_corte_ambiguo_del_pid_42();
+
+        let errores = e.reconcile_with(
+            &deseado(42, 2000, APP),
+            |p| p == 42,
+            |_| Some(START),
+            |_, _| false,
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "el corte de 2000 se aplicó: {:?}",
+            e.motor().insertados
+        );
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+        assert!(!e.hay_cortes_fallidos());
+        assert!(
+            e.motor().quitados.contains(&clave(1000, 42)),
+            "la clave vieja se baja: {:?}",
+            e.motor().quitados
+        );
+        assert_eq!((e.cortes_fallidos(), e.limpiezas_pendientes()), (0, 0));
+    }
+
+    /// #158, espejo (seguridad): el corte vivo-deseado es el de 1000 (marcado) y la
+    /// entrada fallida `(2000, 42)` es la stale. El reconcile del tick CONSERVA el
+    /// corte de 1000 —no lo baja ni lo re-marca con 2000— y drena la stale.
+    #[test]
+    fn el_reconcile_del_tick_no_pisa_el_corte_vivo_cuando_la_fallida_es_la_vieja() {
+        let mut e = enforcer_con_corte_ambiguo_del_pid_42();
+
+        let errores = e.reconcile_with(
+            &deseado(42, 1000, APP),
+            |p| p == 42,
+            |_| Some(START),
+            |_, _| true,
+        );
+
+        // La stale (2000, START_VIEJO) se drena por RECICLAJE: el starttime vivo del
+        // pid (START) no es el de esa encarnación, aunque la política siga cortando.
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados.get(&42), Some(&1000), "el corte vivo sigue");
+        assert!(
+            !e.motor().quitados.contains(&clave(1000, 42)),
+            "no se baja el corte vivo: {:?}",
+            e.motor().quitados
+        );
+        assert!(
+            !e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "no se re-marca con la identidad vieja: {:?}",
+            e.motor().insertados
+        );
+        assert!(!e.hay_cortes_fallidos(), "la fallida stale se drena");
+    }
+
+    /// Exe que la política YA NO corta: el del marcador stale del pid 42 bajo 1000.
+    const OTRO_EXE: &str = "/usr/bin/otro";
+
+    /// F1 de #162: el pid 42 tiene un marcador STALE bajo 1000 (`OTRO_EXE`, starttime
+    /// viejo; su `Exit` se perdió) y, además, un corte fallido VIVO bajo 2000 (`APP`,
+    /// `START`, la encarnación actual que la política sigue cortando).
+    fn enforcer_con_marcador_stale_y_corte_fallido_vivo_del_pid_42() -> Enforcer<MotorFalso> {
+        let mut e = enforcer_falso();
+        e.block_with_identity(1000, 42, OTRO_EXE, START_VIEJO)
+            .expect("marcador stale");
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(
+            e.block_with_identity(2000, 42, APP, START).is_err(),
+            "mapa lleno"
+        );
+        assert_eq!(e.marcados.get(&42), Some(&1000));
+        assert_eq!(e.cortes_fallidos(), 1);
+        e
+    }
+
+    /// F1 de #162 (CWE-636): el barrido de sobrantes baja el marcador stale de 1000
+    /// SIN drenar el corte fallido vivo de 2000. Si lo drenara, antes de que la
+    /// guarda de conservación lo vea, el `unblock` de una clave ausente cuenta como
+    /// éxito y el corte deseado de un proceso vivo se perdería para siempre.
+    #[test]
+    fn el_reconcile_del_tick_conserva_el_corte_fallido_vivo_cuando_el_marcador_es_stale() {
+        let mut e = enforcer_con_marcador_stale_y_corte_fallido_vivo_del_pid_42();
+
+        let errores = e.reconcile_with(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(START),
+            |uid, exe| (uid, exe) == (2000, APP),
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.hay_cortes_fallidos(),
+            "el corte vivo denegado se conserva"
+        );
+        assert_eq!(e.cortes_fallidos(), 1);
+        assert!(
+            !e.motor().quitados.contains(&clave(2000, 42)),
+            "no se baja la clave del corte vivo: {:?}",
+            e.motor().quitados
+        );
+        assert!(
+            e.motor().quitados.contains(&clave(1000, 42)),
+            "el marcador stale sí se limpia: {:?}",
+            e.motor().quitados
+        );
+
+        // Recuperado el mapa, el reintento re-aplica el corte conservado.
+        e.firewall.motor.falla_al_insertar = None;
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "el corte de 2000 se re-aplicó: {:?}",
+            e.motor().insertados
+        );
+        assert!(!e.hay_cortes_fallidos());
+    }
+
+    // ── #158 / CodeRabbit en #162: la conservación del corte fallido vivo ──────
+
+    /// Un corte `(2000, 42)` cuyo `block` falló con la identidad REAL (`APP`, `START`)
+    /// y el pid ausente de `deseados` (exe ilegible: no se lo pudo poner ahí).
+    fn enforcer_con_corte_fallido_de_exe_ilegible() -> Enforcer<MotorFalso> {
+        let mut e = enforcer_falso();
+        e.firewall.motor.falla_al_insertar = Some(error_mapa_lleno());
+        assert!(e.block_with_identity(2000, 42, APP, START).is_err());
+        assert_eq!(e.cortes_fallidos(), 1);
+        e
+    }
+
+    /// Escenario A (el fail-open que se cierra): pid VIVO, no reciclado, cuyo exe
+    /// anotado la política todavía corta y que no está en `deseados`. El reconcile
+    /// CONSERVA la entrada —no la drena ni baja su clave—, así el reintento la
+    /// re-aplica cuando el mapa se recupera.
+    #[test]
+    fn el_reconcile_conserva_el_corte_fallido_de_un_proceso_vivo_con_exe_ilegible() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+
+        let errores = e.reconcile_with(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(START),
+            |uid, exe| (uid, exe) == (2000, APP),
+        );
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(e.hay_cortes_fallidos(), "la entrada se conserva");
+        assert_eq!(e.cortes_fallidos(), 1);
+        assert!(
+            e.motor().quitados.is_empty(),
+            "no se toca el mapa: {:?}",
+            e.motor().quitados
+        );
+
+        // El mapa se recuperó: el reintento re-aplica el corte, y ya no queda pendiente.
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(e.motor().insertados.contains(&(clave(2000, 42), DENY)));
+        assert!(!e.hay_cortes_fallidos());
+    }
+
+    /// Escenario A, contraparte: la conservación es condicional. Pid muerto,
+    /// reciclado (starttime vivo distinto del anotado) o liberado por la política:
+    /// la entrada se DRENA (se baja la clave y se la olvida).
+    #[test]
+    fn el_reconcile_drena_el_corte_fallido_si_el_pid_murio() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+        let errores = e.reconcile_with(&HashMap::new(), |_| false, |_| None, |_, _| true);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(!e.hay_cortes_fallidos(), "pid muerto: se drena");
+        assert!(e.motor().quitados.contains(&clave(2000, 42)));
+    }
+
+    #[test]
+    fn el_reconcile_drena_el_corte_fallido_si_el_pid_fue_reciclado() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+        let errores = e.reconcile_with(
+            &HashMap::new(),
+            |p| p == 42,
+            |_| Some(START + 1),
+            |_, _| true,
+        );
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(!e.hay_cortes_fallidos(), "starttime distinto: se drena");
+        assert!(e.motor().quitados.contains(&clave(2000, 42)));
+    }
+
+    #[test]
+    fn el_reconcile_drena_el_corte_fallido_si_la_politica_lo_libero() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+        let errores = e.reconcile_with(&HashMap::new(), |p| p == 42, |_| Some(START), |_, _| false);
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(!e.hay_cortes_fallidos(), "política liberó: se drena");
+        assert!(e.motor().quitados.contains(&clave(2000, 42)));
+    }
+
+    /// Hallazgo de CodeRabbit en #162: si la guarda RECHAZA la entrada (la política
+    /// la liberó) pero el `unblock` falla de verdad, la entrada pasa a la cola de
+    /// SÓLO BORRADO, no se queda en la de re-bloqueo; si no, el reintento acotado
+    /// re-aplicaría una denegación que la política ya levantó.
+    #[test]
+    fn el_corte_liberado_cuyo_borrado_falla_no_se_re_bloquea_en_el_reintento() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+        e.firewall.motor.falla_al_quitar = Some(error_borrado_real());
+
+        let errores = e.reconcile_with(&HashMap::new(), |p| p == 42, |_| Some(START), |_, _| false);
+
+        assert!(!errores.is_empty(), "el error real del borrado sube");
+        assert_eq!(e.cortes_fallidos(), 0, "salió de la cola de re-bloqueo");
+        assert_eq!(e.limpiezas_pendientes(), 1, "entró a la de sólo borrado");
+
+        // El borrado ya funciona: el reintento sólo borra, no vuelve a cortar.
+        let errores = e.reintentar_pendientes_m0();
+        assert!(errores.is_empty(), "{errores:?}");
+        assert!(
+            !e.motor().insertados.contains(&(clave(2000, 42), DENY)),
+            "no se re-bloquea lo que la política liberó"
+        );
+        assert_eq!(e.limpiezas_pendientes(), 0, "el borrado se completó");
+    }
+
+    /// Escenario B: el reintento acotado re-marca con la identidad REAL guardada,
+    /// no con un placeholder vacío; sin eso la guarda de sobrantes (#154) no
+    /// reconocería al pid por su exe anotado.
+    #[test]
+    fn el_reintento_re_marca_el_corte_fallido_con_su_identidad_real() {
+        let mut e = enforcer_con_corte_fallido_de_exe_ilegible();
+
+        let errores = e.reintentar_pendientes_m0();
+
+        assert!(errores.is_empty(), "{errores:?}");
+        assert_eq!(e.marcados.get(&42), Some(&2000));
+        assert_eq!(
+            e.marked_identity_of(42),
+            Some((APP.to_string(), START)),
+            "la identidad anotada es la real, no la vacía"
+        );
     }
 
     // ── #154 F2: reciclaje del pid (starttime) ─────────────────────────────────

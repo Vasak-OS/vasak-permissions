@@ -2213,6 +2213,41 @@ fn service_bus() -> zbus::Result<zbus::connection::Builder<'static>> {
     zbus::connection::Builder::system()
 }
 
+/// El tick M0 del barrido periódico (#158): corre el reintento ACOTADO de
+/// limpiezas pendientes y, si tras él SIGUEN quedando cortes deseados fallidos
+/// —los ambiguos que el reintento difiere— invoca `resync` para re-aplicarlos
+/// con `deseados` sin esperar un evento, cerrando la ventana en que un proceso
+/// vivo quedaría sin cortar con el mapa BPF ya recuperado.
+///
+/// `resync` se llama SIN el candado del enforcer tomado: `resincronizar`
+/// re-adquiere ese candado por su cuenta y sostenerlo aquí sería un deadlock.
+/// La guarda del enforcer sólo vive dentro del `and_then`, que la consume al
+/// devolver el bool, así que ya está soltada cuando se llama a `resync`.
+/// `resync` se inyecta para poder probar justamente eso —que corre con el
+/// candado libre— y que sólo corre cuando quedaron cortes fallidos.
+fn barrido_tick_m0<M: firewall::MotorBpf>(
+    enforcer: &std::sync::Mutex<Option<firewall::Enforcer<M>>>,
+    resync: impl FnOnce(),
+) {
+    let hay_cortes_fallidos = enforcer
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            guard.as_mut().map(|enf| {
+                if enf.hay_pendientes_m0() {
+                    for e in enf.reintentar_pendientes_m0() {
+                        tracing::error!("Cortafuegos (reintento de pendientes M0): {e}");
+                    }
+                }
+                enf.hay_cortes_fallidos()
+            })
+        })
+        .unwrap_or(false);
+    if hay_cortes_fallidos {
+        resync();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -2366,26 +2401,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // (M2, PR-C), y bajar las IPs de dominio vencidas por TTL (PR-B).
                 firewall::resolver::refrescar(&ctx);
                 firewall::dominio::barrer(&ctx, firewall::dominio::ahora_epoch());
-                // Reintentar las limpiezas M0 que quedaron pendientes (un `unblock`
-                // de BPF que falló de verdad, o una clave huérfana por reciclaje de
-                // pid): sin esto el reintento espera a un cambio de switch o a un
-                // exec posterior del pid (#148 parte 2). Es un camino ACOTADO a las
-                // claves huérfanas ya anotadas, NO un resync completo: no barre
-                // `/proc` ni re-deriva el conjunto deseado, así que no puede bajar el
-                // corte de un proceso ajeno —p.ej. uno que borró su ejecutable en
-                // vivo y dejó de resolver contra la política, que un resync completo
-                // sacaría de `deseados` y descortaría (fail-open, hallazgo de
-                // CodeRabbit en #155)—. Todo bajo el candado del enforcer; el caso
-                // normal es que no haya nada pendiente y el walk sea trivial.
-                if let Ok(mut guard) = ctx.enforcer.lock() {
-                    if let Some(enf) = guard.as_mut() {
-                        if enf.hay_pendientes_m0() {
-                            for e in enf.reintentar_pendientes_m0() {
-                                tracing::error!("Cortafuegos (reintento de pendientes M0): {e}");
-                            }
-                        }
-                    }
-                }
+                // #158: reintentar las limpiezas M0 pendientes (camino ACOTADO a
+                // las claves huérfanas ya anotadas: no barre `/proc` ni re-deriva
+                // el conjunto deseado) y, si tras él SIGUEN quedando cortes deseados
+                // fallidos —los ambiguos que el reintento difiere—, re-sincronizar
+                // con `deseados` fresco para re-aplicar el corte salteado sin
+                // esperar un evento. Sin este tick, el proceso vivo quedaría sin
+                // cortar con el mapa BPF ya recuperado. Seguro de correr
+                // periódicamente desde #154: la guarda de conservación juzga al pid
+                // por su exe ANOTADO (`marked_identities`), no por `/proc` en vivo,
+                // así que no descorta a un proceso que borró su ejecutable (el
+                // fail-open de #155 quedó cerrado). El `resync` va gateado para no
+                // barrer `/proc` en el caso normal, y se llama con el candado del
+                // enforcer ya soltado —`resincronizar` lo re-adquiere—: ver
+                // `barrido_tick_m0`.
+                barrido_tick_m0(&ctx.enforcer, || firewall::enrolar::resincronizar(&ctx));
             })
             .await;
         }
@@ -6074,5 +6104,37 @@ mod tests_reask {
         );
         assert!(gate < aviso, "avisar_cambio corre fuera del gate `cambió`");
         assert!(cuerpo.contains("let cambió = policy.record("));
+    }
+
+    /// #158: el tick del barrido corre el `resincronizar` completo cuando, tras el
+    /// reintento acotado, quedan cortes fallidos ambiguos, y lo corre con el candado
+    /// del enforcer LIBRE (`resincronizar` toma los suyos: sostenerlo sería deadlock).
+    #[test]
+    fn el_tick_del_barrido_resincroniza_con_el_candado_libre_si_quedan_cortes_fallidos() {
+        let enforcer = std::sync::Mutex::new(Some(firewall::enforcer_con_corte_fallido_m0()));
+        let mut corrio = false;
+        let mut libre = false;
+
+        barrido_tick_m0(&enforcer, || {
+            corrio = true;
+            libre = enforcer.try_lock().is_ok();
+        });
+
+        assert!(
+            corrio,
+            "quedaban cortes fallidos: el tick debe resincronizar"
+        );
+        assert!(libre, "el resync corre con el candado del enforcer libre");
+    }
+
+    /// #158: sin cortes fallidos el tick no barre `/proc` (caso normal).
+    #[test]
+    fn el_tick_del_barrido_no_resincroniza_si_no_hay_cortes_fallidos() {
+        let enforcer = std::sync::Mutex::new(Some(firewall::enforcer_falso()));
+        let mut corrio = false;
+
+        barrido_tick_m0(&enforcer, || corrio = true);
+
+        assert!(!corrio, "sin cortes fallidos no hay resync");
     }
 }
