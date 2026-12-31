@@ -6146,11 +6146,66 @@ mod tests_reask {
             consulta < gate && gate < resync,
             "resincronizar bajo el gate"
         );
-        // Dentro del gate sólo está el resync: el candado del enforcer ya se soltó.
-        let en_el_gate = &barrido[gate..resync];
+        // El cuerpo del `if`, por llaves balanceadas: el resync tiene que estar
+        // ADENTRO (no tras un `{}` vacío) y sin ningún candado del enforcer vivo.
+        let abre = gate + "if hay_cortes_fallidos ".len();
+        let mut nivel = 0usize;
+        let mut cierra = None;
+        for (i, c) in barrido[abre..].char_indices() {
+            match c {
+                '{' => nivel += 1,
+                '}' => {
+                    nivel -= 1;
+                    if nivel == 0 {
+                        cierra = Some(abre + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cuerpo = &barrido[abre + 1..cierra.expect("el `if` cierra su bloque")];
         assert!(
-            !en_el_gate.contains("enforcer.lock()"),
+            cuerpo.contains("firewall::enrolar::resincronizar(&ctx)"),
+            "resincronizar corre DENTRO del bloque del gate: {cuerpo:?}"
+        );
+        assert!(
+            !cuerpo.contains(".lock()"),
             "resincronizar corre fuera del candado del enforcer"
+        );
+        // Ningún guard del enforcer sostenido hasta ahí: el candado se toma una vez,
+        // dentro de la expresión que calcula el predicado (el guard es temporal del
+        // cierre) y no se liga a una variable `guard` que siga viva en el resync.
+        let antes_del_gate = &barrido[consulta..gate];
+        // Y el último `.lock()` previo al gate tiene que haber cerrado todos sus
+        // bloques antes de él: un `if let Ok(guard) = ...lock() { ... if gate {` deja
+        // llaves abiertas y sostendría el guard a través del resync (deadlock).
+        let ultimo_lock = barrido[..gate]
+            .rfind(".lock()")
+            .expect("el candado del predicado");
+        // Todo `.lock()` previo al gate se consume en una cadena temporal (`.lock().ok()
+        // ...`): ligar el guard a una variable (`let _g = ...lock()`) lo sostendría
+        // hasta el final del bloque, o sea a través del resync.
+        for (i, _) in barrido[..gate].match_indices(".lock()") {
+            let sigue: String = barrido[i + ".lock()".len()..]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .take(4)
+                .collect();
+            assert_eq!(
+                sigue, ".ok(",
+                "el guard del enforcer no se liga a una variable"
+            );
+        }
+        let abiertas = barrido[ultimo_lock..gate].matches('{').count();
+        let cerradas = barrido[ultimo_lock..gate].matches('}').count();
+        assert_eq!(
+            abiertas, cerradas,
+            "el candado del enforcer sigue vivo al llegar al resync"
+        );
+        assert!(
+            !antes_del_gate.contains("let mut guard") && !antes_del_gate.contains("let guard"),
+            "el guard del enforcer no puede ligarse a una variable viva hasta el resync"
         );
     }
 }
